@@ -274,7 +274,7 @@ export function createNextHandlerWrapper<Request extends {
   body?: unknown;
   logger?: unknown;
   log?: unknown;
-}, Response extends { statusCode?: number }, Result>(
+}, Response extends { statusCode?: number; end?: (...args: unknown[]) => unknown }, Result>(
   sdk: FrameworkSdkBridge,
   handler: NextApiHandler<Request, Response, Result>
 ): NextWrappedHandler<Request, Response, Result> {
@@ -297,10 +297,36 @@ export function createNextHandlerWrapper<Request extends {
     return run(requestSnapshot, async () => {
       const lifecycle = watchNodeRequestEnd(sdk, request, response);
       captureWithConsoleFallback(sdk, request.logger ?? request.log);
+      const startedAt = Date.now();
+      let requestCaptured = false;
+      const finalizeRequest = (fallbackStatusCode?: number): void => {
+        if (requestCaptured) {
+          return;
+        }
+        requestCaptured = true;
+        const statusCode = response.statusCode ?? fallbackStatusCode;
+        sdk.captureRequest(
+          requestSnapshot,
+          buildResponseSnapshot({
+            ...(statusCode === undefined ? {} : { statusCode }),
+            durationMs: Date.now() - startedAt
+          })
+        );
+      };
+      const originalEnd = typeof response.end === "function" ? response.end : undefined;
+      if (originalEnd !== undefined) {
+        response.end = (...args: unknown[]): unknown => {
+          finalizeRequest();
+          return Reflect.apply(originalEnd, response, args);
+        };
+      }
 
       try {
-        return await handler(request, response);
+        const result = await handler(request, response);
+        finalizeRequest();
+        return result;
       } catch (error) {
+        finalizeRequest(500);
         sdk.captureException(error, {
           handled: false,
           request: requestSnapshot,

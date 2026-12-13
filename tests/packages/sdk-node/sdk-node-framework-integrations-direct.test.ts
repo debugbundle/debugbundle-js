@@ -158,7 +158,8 @@ describe("sdk-node framework integrations direct", () => {
     const attachLogger = vi.fn().mockReturnValue(false);
     const captureConsole = vi.fn();
     const captureException = vi.fn();
-    const sdk = createSdkBridge({ attachLogger, captureConsole, captureException });
+    const captureRequest = vi.fn();
+    const sdk = createSdkBridge({ attachLogger, captureConsole, captureException, captureRequest });
     const handler = createNextHandlerWrapper(sdk, () => Promise.resolve("ok"));
 
     await expect(
@@ -179,6 +180,10 @@ describe("sdk-node framework integrations direct", () => {
 
     expect(captureConsole).toHaveBeenCalledTimes(1);
     expect(captureException).not.toHaveBeenCalled();
+    expect(captureRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ method: "DELETE", path: "/api/orders/123" }),
+      expect.objectContaining({ statusCode: 202 })
+    );
   });
 
   it("should capture next handler failures with a default 500 status", async (): Promise<void> => {

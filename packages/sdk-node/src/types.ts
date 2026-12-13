@@ -229,6 +229,7 @@ export interface ProbeOptions {
 export type ModuleResolver = (moduleName: string) => string;
 
 export interface DebugBundleNodeInitConfig {
+  security?: import("./security.js").SecurityOptions;
   evidenceCapabilities?: EvidenceCapabilities;
   captureExceptionEvidence?: boolean;
   captureRecoveryObservations?: boolean;

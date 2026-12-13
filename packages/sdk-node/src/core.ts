@@ -9,6 +9,7 @@ import { NodeOperationContext } from "./operation-context.js";
 import { sanitizeTelemetry } from "@debugbundle/redaction";
 
 import { createEventEnvelope, DiagnosticCaptureBudget, EvidenceDeliveryState, type EventEnvelope } from "@debugbundle/shared-types";
+import { createSecurityEmitter } from "./security.js";
 import { resolveDefaultNodeTransport, isFileTransport } from "./file-transport.js";
 import { fitNodeWireEvent, deferNodeWireTail } from "./wire-batch.js";
 import { BoundedEventBuffer } from "./buffer-admission.js";
@@ -84,6 +85,8 @@ import {
 } from "./utils.js";
 
 export class DebugBundleNodeSdk implements FrameworkSdkBridge {
+  private readonly securityEmitter = createSecurityEmitter();
+  public readonly security = this.securityEmitter.events;
   private config: ActiveConfig | null = null;
   private readonly boundedBuffer = new BoundedEventBuffer();
   private buffer: EventEnvelope[] = this.boundedBuffer.events;
@@ -201,6 +204,27 @@ export class DebugBundleNodeSdk implements FrameworkSdkBridge {
       ...(config.onDiagnostic === undefined ? {} : { onDiagnostic: config.onDiagnostic })
     };
 
+    if (config.security) {
+      if (
+        (config.projectMode === undefined || config.projectMode === "connected") &&
+        resolvedTransport.shouldRefreshRemoteConfig &&
+        !isFileTransport(resolvedTransport.transport) &&
+        config.transport === undefined
+      ) {
+        this.securityEmitter.configure(
+          config.security,
+          this.config.endpoint,
+          fetchImpl,
+          (code, message) => this.emitDiagnostic(code, message)
+        );
+      } else {
+        this.emitDiagnostic(
+          "security_transport_disabled",
+          "Security emitter requires connected remote HTTP delivery without a custom transport."
+        );
+      }
+    }
+
     if (resolvedTransport.diagnostic !== undefined) {
       this.emitDiagnostic(
         resolvedTransport.diagnostic.code,
@@ -227,6 +251,7 @@ export class DebugBundleNodeSdk implements FrameworkSdkBridge {
   }
 
   public dispose(): void {
+    this.securityEmitter.dispose();
     this.generation++;
     this.clearFlushTimer();
     this.clearRemoteProbePollTimer();
@@ -525,11 +550,13 @@ export class DebugBundleNodeSdk implements FrameworkSdkBridge {
   private registerShutdownFlush(): void { this.lifecycle.registerShutdownFlush(); }
 
   public async flush(): Promise<void> {
-    if (inInternalDiagnostic()) return;
-    if (this.config === null) {
-      return;
-    }
+    if (inInternalDiagnostic() || this.config === null) return;
+    // Explicit shutdown waits for both queues. Each queue owns its own in-flight work.
+    await Promise.all([this.flushOrdinary(), this.securityEmitter.flush()]);
+  }
 
+  private async flushOrdinary(): Promise<void> {
+    if (inInternalDiagnostic() || this.config === null) return;
     if (this.flushPromise !== null) {
       return this.flushPromise;
     }
@@ -760,7 +787,7 @@ export class DebugBundleNodeSdk implements FrameworkSdkBridge {
     if (dropped.includes(event)) return false;
 
     if (this.buffer.length >= config.batchSize && (this.nextRetryAt === null || Date.now() >= this.nextRetryAt)) {
-      void this.flush();
+      void this.flushOrdinary();
       return true;
     }
 
@@ -777,7 +804,7 @@ export class DebugBundleNodeSdk implements FrameworkSdkBridge {
     const timeoutMs = delayMs ?? config.flushInterval;
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
-      void this.flush();
+      void this.flushOrdinary();
     }, timeoutMs);
   }
 

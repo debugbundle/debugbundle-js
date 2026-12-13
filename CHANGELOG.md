@@ -7,6 +7,10 @@ is required for the migrated SDK dependency graph.
 
 ## [Unreleased]
 
+## [3.4.0] - 2026-12-13
+
+- Add optional server security decisions, identity-free reporting and Next.js request capture to Node. Adopt shared types 3.11.0 and redaction 2.9.0 in both SDKs. Redact security source secrets and reference keys in telemetry.
+
 ## [3.3.0] - 2026-11-25
 
 - Add exact-key privacy rules to Browser and Node capture and preserve validated protocol fields.

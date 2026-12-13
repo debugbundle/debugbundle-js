@@ -1,3 +1,4 @@
+export type { SecurityOptions, SecurityEvents } from "./security.js";
 export { DebugBundleNodeSdk, createDebugBundleSdk, debugbundle } from "./core.js";
 export { createFileTransport, type FileTransportOptions } from "./file-transport.js";
 export {

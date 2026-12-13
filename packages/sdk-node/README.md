@@ -255,3 +255,17 @@ throwing hooks retain the established protected-original fallback.
 ### Internal SDK diagnostics
 
 Internal diagnostics are optional and local through `onDiagnostic`; the SDK has no separate maintainer-reporting channel. Callback failures and rejected native Promises are contained, and diagnostic-context logs are excluded from SDK capture. Default and custom `redactFields` apply; metadata over 4 KiB UTF-8 JSON is omitted and output is capped at ten diagnostics per client configuration per 60-second window. Callbacks run synchronously and must return promptly; async return values are not awaited, and at most one unsettled diagnostic Promise is observed per client configuration. Normal application capture is independent of this output.
+
+## Server security decisions
+
+[Application Security](https://debugbundle.com/docs/application-security/) checks eligible request events automatically and routes qualifying medium, high, and critical findings through your existing project alert rules. This requires no new SDK call or source secret. To add backend decisions, check that your installed SDK provides the security helper below and create a server source under **Project → Security**. For identity-free framework decisions or anonymous failed sign-ins only, pass `security: { sourceSecret }` without a reference key.
+
+Use `frameworkDecision(action)` on the server security helper for a final `sign_in_failed`, `access_denied`, `account_locked` or `csrf_rejected` decision without an identity. Report each decision once. Do not infer identity or lockouts from an HTTP status.
+
+For a connected HTTPS Node server, pass `security: { sourceSecret, referenceKey, keyVersion: 1, tenant }` to `debugbundle.init`. Use a separate source secret from **Project → Security** and an independent 32-byte lowercase hex reference key. At the application decision call `debugbundle.security.signInFailed({ accountRef })`, `debugbundle.security.accessDenied({ actorRef, action: "data_export" })` or `debugbundle.security.credentialRevokedUse({ credentialRef })`. Unknown accounts can omit the reference.
+
+The private sender queues up to 100 decisions, sends up to 25 at a time and retries ambiguous delivery once. If you supply `security.allow(name)`, return `true` synchronously to admit a decision. Ordinary `beforeSend` hooks, custom transports, files and relays never receive these events. Local-only mode disables the private sender in every environment.
+
+At shutdown, call `await debugbundle.flush()` to wait for both queues, including decisions queued during an earlier send. Check `debugbundle.security.dropped` before disposing or reinitialising the SDK. Those operations clear waiting decisions and reset the counter.
+
+Use only opaque internal record IDs after an authoritative backend decision. Supported privileged actions are `data_export`, `role_change` and `api_key_create`. Never pass a credential, submitted username, email or IP address. A revoked credential must already have been recognised by the verifier. Instrument each decision once.
