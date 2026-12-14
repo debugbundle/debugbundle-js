@@ -1,6 +1,6 @@
 {
   "name": "@debugbundle/sdk-node",
-  "version": "3.4.0",
+  "version": "3.5.0",
   "private": false,
   "type": "module",
   "license": "Apache-2.0",
@@ -31,7 +31,7 @@
     "build": "tsc -p tsconfig.build.json"
   },
   "dependencies": {
-    "@debugbundle/shared-types": "3.11.0",
+    "@debugbundle/shared-types": "3.13.0",
     "@debugbundle/redaction": "2.9.0",
     "zod": "^4.6.7"
   }

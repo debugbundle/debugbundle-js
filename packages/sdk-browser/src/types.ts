@@ -49,6 +49,7 @@ export type BrowserAnalyticsEventKind =
   | "session_summary";
 export type BreadcrumbType = "route_change" | "click" | "form_submit" | "console_log" | "network_request";
 export type BrowserPattern = string;
+export type BrowserCaptureResourceErrorsMode = "all" | "visible_only" | "context_only" | "off";
 export type BrowserCapturePreset = "minimal" | "balanced" | "investigative";
 export type BrowserCaptureRequestEvents = "off" | "failures_only" | "filtered" | "all";
 export type BrowserHttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS";
@@ -270,6 +271,7 @@ export interface BrowserDeviceInfo {
   language: string | null;
   connection_type: string | null;
   color_scheme_preference: "light" | "dark" | "no-preference" | null;
+  automated?: boolean;
 }
 
 export interface BrowserFetchResponse {
@@ -318,6 +320,7 @@ export interface BrowserNavigatorSource {
   userAgent?: string;
   language?: string;
   maxTouchPoints?: number;
+  webdriver?: boolean;
   connection?: {
     effectiveType?: unknown;
   } | null;
@@ -424,6 +427,7 @@ export interface DebugBundleBrowserInitConfig {
   captureClicks?: boolean;
   captureRouteChanges?: boolean;
   captureConsole?: boolean;
+  captureResourceErrors?: BrowserCaptureResourceErrorsMode;
   networkFilter?: BrowserNetworkFilterConfig;
   sessionSampleRate?: number;
   maxEventsPerSession?: number;
@@ -568,6 +572,7 @@ export interface ActiveConfig {
   captureClicks: boolean;
   captureRouteChanges: boolean;
   captureConsole: boolean;
+  captureResourceErrors: BrowserCaptureResourceErrorsMode;
   networkFilter: NormalizedBrowserNetworkFilter;
   sessionSampleRate: number;
   maxEventsPerSession: number;

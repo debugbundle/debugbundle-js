@@ -548,6 +548,7 @@ export function collectDeviceInfo(): BrowserDeviceInfo {
           ? navigatorObject.connection.effectiveType
           : null
         : null,
-    color_scheme_preference: colorSchemePreference
+    color_scheme_preference: colorSchemePreference,
+    ...(navigatorObject?.webdriver === true ? { automated: true } : {})
   };
 }

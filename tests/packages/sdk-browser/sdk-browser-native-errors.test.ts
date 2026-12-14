@@ -1,5 +1,6 @@
 import { runInNewContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
+import { createDebugBundleBrowserSdk } from "../../../packages/sdk-browser/src/index.js";
 import * as fixtures from "../../helpers/sdk-browser-fixtures.js";
 
 // Web IDL properties live on native prototypes, unlike enumerable POJO fixtures.
@@ -153,5 +154,70 @@ describe("native browser error capture", () => {
     const restoredEvents = fixtures.createTransportEvents(transport, 1);
     const visibleEvent = fixtures.getFrontendExceptionEvent(restoredEvents[0]);
     expect(visibleEvent.payload.browser_event?.page?.visibility_state).toBe("visible");
+  });
+
+  it("records automated: true when navigator.webdriver is true and respects captureResourceErrors modes", async () => {
+    const globals = fixtures.installBrowserGlobals();
+    (globalThis.navigator as unknown as { webdriver?: boolean }).webdriver = true;
+    const transport = vi.fn().mockResolvedValue({ status: 202 });
+    const sdk = createDebugBundleBrowserSdk();
+    fixtures.activeSdks.push(sdk);
+    sdk.init({
+      projectToken: "dbundle_proj_browser",
+      service: "checkout-web",
+      environment: "production",
+      flushInterval: 60_000,
+      transport,
+      captureResourceErrors: "visible_only"
+    });
+
+    // Hidden/unloaded resource error under visible_only is converted to local breadcrumb instead of emitted
+    globals.windowTarget.dispatch("pagehide", nativeFields({ persisted: true }));
+    globals.windowTarget.dispatch(
+      "error",
+      nativeFields({
+        target: nativeFields({ tagName: "IMG", src: "https://app.example.com/images/hero.webp" })
+      })
+    );
+    await sdk.flush();
+    expect(transport).not.toHaveBeenCalled();
+
+    // Real visible exception still emits and carries device.automated = true when webdriver is set
+    globals.windowTarget.dispatch("pageshow", nativeFields({ persisted: true }));
+    sdk.captureException(new Error("Checkout failed"));
+    await sdk.flush();
+    const captured = fixtures.getFrontendExceptionEvent(fixtures.createTransportEvents(transport, 0)[0]);
+    expect((captured.payload.device as Record<string, unknown>)?.["automated"]).toBe(true);
+    expect(captured.payload.breadcrumbs?.some((b) => b.data["message"] === "Browser resource load error")).toBe(true);
+  });
+
+  it("supports captureResourceErrors context_only and off modes", async () => {
+    const contextOnly = fixtures.createSdk({ captureResourceErrors: "context_only" });
+    contextOnly.globals.windowTarget.dispatch(
+      "error",
+      nativeFields({
+        target: nativeFields({ tagName: "SCRIPT", src: "https://app.example.com/assets/widget.js" })
+      })
+    );
+    await contextOnly.sdk.flush();
+    expect(contextOnly.transport).not.toHaveBeenCalled();
+    contextOnly.sdk.captureException(new Error("Widget init failed"));
+    await contextOnly.sdk.flush();
+    const contextEvent = fixtures.getFrontendExceptionEvent(fixtures.createTransportEvents(contextOnly.transport, 0)[0]);
+    expect(contextEvent.payload.breadcrumbs?.some((b) => b.data["message"] === "Browser resource load error")).toBe(true);
+
+    const offMode = fixtures.createSdk({ captureResourceErrors: "off" });
+    offMode.globals.windowTarget.dispatch(
+      "error",
+      nativeFields({
+        target: nativeFields({ tagName: "SCRIPT", src: "https://app.example.com/assets/widget.js" })
+      })
+    );
+    await offMode.sdk.flush();
+    expect(offMode.transport).not.toHaveBeenCalled();
+    offMode.sdk.captureException(new Error("Other error"));
+    await offMode.sdk.flush();
+    const offEvent = fixtures.getFrontendExceptionEvent(fixtures.createTransportEvents(offMode.transport, 0)[0]);
+    expect(offEvent.payload.breadcrumbs?.some((b) => b.data["message"] === "Browser resource load error")).toBe(false);
   });
 });

@@ -1,17 +1,45 @@
 import { normalizeUnhandledRejectionReason } from "./capture-helpers.js";
 import { hasErrorDetails, readNativeField } from "./native-fields.js";
 import { normalizeBrowserErrorEvent } from "./runtime.js";
-import type { CaptureBrowserExceptionContext } from "./types.js";
+import type {
+  BrowserCaptureResourceErrorsMode,
+  CaptureBrowserExceptionContext
+} from "./types.js";
 
 type Capture = (error: unknown, context: CaptureBrowserExceptionContext) => void;
 
 export function captureNativeError(
   event: unknown,
   capture: Capture,
-  options?: { pageUnloading?: boolean }
+  options?: {
+    pageUnloading?: boolean;
+    captureResourceErrors?: BrowserCaptureResourceErrorsMode;
+    onResourceBreadcrumb?: (data: Record<string, unknown>) => void;
+  }
 ): void {
   try {
     const browserEvent = normalizeBrowserErrorEvent(event, options);
+    if (browserEvent.kind === "resource_error") {
+      const mode = options?.captureResourceErrors ?? "all";
+      if (mode === "off") {
+        return;
+      }
+      const visibilityState = browserEvent.page?.visibility_state;
+      const isHiddenOrUnloaded =
+        visibilityState === "hidden" ||
+        visibilityState === "prerender" ||
+        visibilityState === "unloaded";
+      if (mode === "context_only" || (mode === "visible_only" && isHiddenOrUnloaded)) {
+        options?.onResourceBreadcrumb?.({
+          level: "warning",
+          message: "Browser resource load error",
+          tag_name: browserEvent.target?.tag_name ?? null,
+          source_url: browserEvent.target?.source_url ?? browserEvent.file_name ?? null,
+          visibility_state: visibilityState ?? null
+        });
+        return;
+      }
+    }
     const fallback = browserEvent.kind === "resource_error" ? "Browser resource load error" : "Window error";
     // A fallback message has no application stack; do not fabricate a listener stack.
     const error = readNativeField(event, "error");

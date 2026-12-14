@@ -7,6 +7,11 @@ is required for the migrated SDK dependency graph.
 
 ## [Unreleased]
 
+## [3.5.0] - 2026-12-14
+
+- Tag browser telemetry with `device.automated: true` when `navigator.webdriver === true`, and add the opt-in `captureResourceErrors` configuration option on `@debugbundle/sdk-browser` (default `true`) to disable passive asset load error capture when desired.
+- Adopt `@debugbundle/shared-types@3.13.0` (`@debugbundle/redaction@2.9.0` retained) across both SDK packages.
+
 ## [3.4.0] - 2026-12-13
 
 - Add optional server security decisions, identity-free reporting and Next.js request capture to Node. Adopt shared types 3.11.0 and redaction 2.9.0 in both SDKs. Redact security source secrets and reference keys in telemetry.

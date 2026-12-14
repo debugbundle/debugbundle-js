@@ -116,6 +116,7 @@ For connected delivery, confirm the event in DebugBundle and inspect its inciden
 | `captureNetwork` | `true` | Capture first-party network breadcrumbs and failure signals. |
 | `captureClicks` | `true` | Capture click breadcrumbs. |
 | `captureRouteChanges` | `true` | Capture route-change breadcrumbs. |
+| `captureResourceErrors` | `true` | Capture passive browser asset load failure events; set `false` to opt out locally while keeping JS exceptions and unhandled rejections enabled. |
 | `captureConsole` | `false` | Capture console warnings and errors. |
 | `networkFilter` | default failure filtering | Include or exclude requests by URL, status, or response time. |
 | `maxEventsPerSession` | `100` | Cap non-exception events per browser session. |

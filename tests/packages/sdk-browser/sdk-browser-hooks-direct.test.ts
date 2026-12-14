@@ -103,6 +103,7 @@ function createConfig(overrides: Partial<ActiveConfig> = {}): ActiveConfig {
     captureClicks: true,
     captureRouteChanges: true,
     captureConsole: true,
+    captureResourceErrors: "all",
     networkFilter: {
       urlPatterns: [],
       urlDenyPatterns: [],

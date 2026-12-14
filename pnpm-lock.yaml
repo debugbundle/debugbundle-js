@@ -12,8 +12,8 @@ importers:
         specifier: 2.9.0
         version: 2.9.0
       '@debugbundle/shared-types':
-        specifier: 3.11.0
-        version: 3.11.0
+        specifier: 3.13.0
+        version: 3.13.0
       '@types/bunyan':
         specifier: ^1.8.11
         version: 1.8.11
@@ -57,8 +57,8 @@ importers:
         specifier: 2.9.0
         version: 2.9.0
       '@debugbundle/shared-types':
-        specifier: 3.11.0
-        version: 3.11.0
+        specifier: 3.13.0
+        version: 3.13.0
 
   packages/sdk-node:
     dependencies:
@@ -66,8 +66,8 @@ importers:
         specifier: 2.9.0
         version: 2.9.0
       '@debugbundle/shared-types':
-        specifier: 3.11.0
-        version: 3.11.0
+        specifier: 3.13.0
+        version: 3.13.0
       zod:
         specifier: ^4.6.7
         version: 4.6.7
@@ -109,8 +109,8 @@ packages:
   '@debugbundle/redaction@2.9.0':
     resolution: {integrity: sha512-Ojhf8S2Qg/HX4rsqjsaHKZWCYAy0GoV/+MBDHNoXT0Mo5ieDyhItBqPLg4CxIumGRofV48WnXxnkn87pbh+gCw==}
 
-  '@debugbundle/shared-types@3.11.0':
-    resolution: {integrity: sha512-fILQqgGdjRidNoqH0kdNdu6En6hqoR/CeFwrwBGM6vFRcCj74DZe7UOVTklf5AVJRYm5UH8KSfgy2ZoMBsipFQ==}
+  '@debugbundle/shared-types@3.13.0':
+    resolution: {integrity: sha512-aKlFQ/g7eS2DQqAtfo4wdz16YRzz+qdVcSB3oBZ/lDm5ydAos+b2CuXRcHOqqi6ZfNo+xeI2JcwNWcpeircTzQ==}
 
   '@emnapi/core@1.9.2':
     resolution: {integrity: sha512-UC+ZhH3XtczQYfOlu3lNEkdW/p4dsJ1r/bP7H8+rhao3TTTMO1ATq/4DdIi23XuGoFY+Cz0JmCbdVl0hz9jZcA==}
@@ -1232,7 +1232,7 @@ snapshots:
 
   '@debugbundle/redaction@2.9.0': {}
 
-  '@debugbundle/shared-types@3.11.0':
+  '@debugbundle/shared-types@3.13.0':
     dependencies:
       zod: 4.6.7
 

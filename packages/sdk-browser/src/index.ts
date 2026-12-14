@@ -197,6 +197,12 @@ export class BrowserSdk implements DebugBundleBrowserEvidenceSdk {
       captureClicks: normalizeBoolean(config.captureClicks, true),
       captureRouteChanges: normalizeBoolean(config.captureRouteChanges, true),
       captureConsole: normalizeBoolean(config.captureConsole, false),
+      captureResourceErrors:
+        config.captureResourceErrors === "visible_only" ||
+        config.captureResourceErrors === "context_only" ||
+        config.captureResourceErrors === "off"
+          ? config.captureResourceErrors
+          : "all",
       networkFilter: normalizeNetworkFilter(config.networkFilter),
       sessionSampleRate: normalizeSampleRate(config.sessionSampleRate, DEFAULT_SESSION_SAMPLE_RATE),
       maxEventsPerSession: normalizePositiveNumber(config.maxEventsPerSession, DEFAULT_MAX_EVENTS_PER_SESSION),
@@ -447,7 +453,15 @@ export class BrowserSdk implements DebugBundleBrowserEvidenceSdk {
       const onError = (event: unknown): void => {
         if (!this.eventTransport.canCaptureDebug("frontend_exception")) return;
         captureNativeError(event, (error, context) => this.captureException(error, context), {
-          pageUnloading: this.pageUnloading
+          pageUnloading: this.pageUnloading,
+          captureResourceErrors: this.config?.captureResourceErrors ?? "all",
+          onResourceBreadcrumb: (data) => {
+            this.addBreadcrumb({
+              ts: new Date().toISOString(),
+              breadcrumb_type: "console_log",
+              data
+            });
+          }
         });
       };
       const onUnhandledRejection = (event: unknown): void => {

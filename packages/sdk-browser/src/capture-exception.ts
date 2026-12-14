@@ -54,7 +54,8 @@ export function createBrowserExceptionEvent(input: { error: unknown; context: Ca
                   touch_capable: device.touch_capable,
                   language: device.language,
                   connection_type: device.connection_type,
-                  color_scheme_preference: device.color_scheme_preference
+                  color_scheme_preference: device.color_scheme_preference,
+                  ...(device.automated === true ? { automated: true } : {})
                 },
           dom_context: domContext
         }
