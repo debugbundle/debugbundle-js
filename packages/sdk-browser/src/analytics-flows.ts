@@ -1,4 +1,5 @@
 import { sanitizeTelemetry } from "@debugbundle/redaction";
+import { classifyCaptureRuleClientFromUserAgent } from "@debugbundle/shared-types";
 
 /** Explicit, bounded flow observations. This client never navigates or supplies consent UI. */
 export interface AnalyticsFlowClientOptions {
@@ -8,11 +9,17 @@ export interface AnalyticsFlowClientOptions {
   flowKey: string;
   enabled?: boolean;
   consentRequired?: boolean;
+  filterBots?: boolean;
+  autoAttribution?: boolean;
   requestTimeoutMs?: number;
+}
+export interface AnalyticsFlowAttribution {
+  source?: string;
+  campaign?: string;
 }
 export interface AnalyticsFlowClient {
   setConsent(granted: boolean): void;
-  start(stepKey: string, attribution?: { source?: string; campaign?: string }): Promise<boolean>;
+  start(stepKey: string, attribution?: AnalyticsFlowAttribution): Promise<boolean>;
   step(stepKey: string): Promise<boolean>;
   handoff(stepKey: string, destination: string): Promise<string | null>;
   arrive(): Promise<boolean>;
@@ -42,6 +49,112 @@ function readAttribution(input: {
     output[key] = value;
   }
   return output;
+}
+function sanitizeFlowLabel(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!labelPattern.test(trimmed)) return undefined;
+  const checked = sanitizeTelemetry(trimmed);
+  return checked.ok && checked.value === trimmed ? trimmed : undefined;
+}
+function isAutomatedFlowBrowser(): boolean {
+  try {
+    const nav = (globalThis as Record<string, unknown>)["navigator"] as
+      | { webdriver?: unknown; userAgent?: unknown }
+      | undefined;
+    if (!nav || typeof nav !== "object") return false;
+    if (nav.webdriver === true) return true;
+    const ua = typeof nav.userAgent === "string" ? nav.userAgent : null;
+    return classifyCaptureRuleClientFromUserAgent(ua).client_kind === "bot";
+  } catch {
+    return false;
+  }
+}
+function readStoredFlowAttribution(storageKey: string): AnalyticsFlowAttribution {
+  try {
+    const raw: unknown = JSON.parse(window.sessionStorage.getItem(storageKey) ?? "null");
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const record = raw as Record<string, unknown>;
+    const source = sanitizeFlowLabel(record["source"]);
+    const campaign = sanitizeFlowLabel(record["campaign"]);
+    return {
+      ...(source === undefined ? {} : { source }),
+      ...(campaign === undefined ? {} : { campaign })
+    };
+  } catch {
+    return {};
+  }
+}
+/** Reads safe, bounded acquisition attribution (utm_source/campaign or external referrer hostname). */
+export function readBrowserFlowAttribution(
+  options: { fallbackSource?: string; storageKey?: string } = {}
+): AnalyticsFlowAttribution {
+  const fresh: AnalyticsFlowAttribution = {};
+  let currentHostname: string | null = null;
+  try {
+    const locationHref =
+      typeof window !== "undefined" && typeof window.location?.href === "string"
+        ? window.location.href
+        : null;
+    if (locationHref !== null) {
+      const parsed = new URL(locationHref);
+      currentHostname = parsed.hostname.toLowerCase();
+      const utmSource = sanitizeFlowLabel(parsed.searchParams.get("utm_source"));
+      const utmCampaign = sanitizeFlowLabel(parsed.searchParams.get("utm_campaign"));
+      if (utmSource !== undefined) fresh.source = utmSource;
+      if (utmCampaign !== undefined) fresh.campaign = utmCampaign;
+    }
+  } catch {
+    /* ignore malformed location */
+  }
+  if (fresh.source === undefined) {
+    try {
+      const doc = (globalThis as Record<string, unknown>)["document"] as
+        | { referrer?: unknown }
+        | undefined;
+      const referrer = typeof doc?.referrer === "string" ? doc.referrer.trim() : "";
+      if (referrer.length > 0) {
+        const refUrl = new URL(referrer);
+        if (refUrl.protocol === "http:" || refUrl.protocol === "https:") {
+          const refHost = refUrl.hostname.toLowerCase();
+          if (refHost.length > 0 && refHost !== currentHostname) {
+            const safeHost = sanitizeFlowLabel(refHost);
+            if (safeHost !== undefined) fresh.source = safeHost;
+          }
+        }
+      }
+    } catch {
+      /* ignore malformed referrer */
+    }
+  }
+
+  const hasFresh = fresh.source !== undefined || fresh.campaign !== undefined;
+  if (options.storageKey !== undefined) {
+    if (hasFresh) {
+      try {
+        window.sessionStorage.setItem(options.storageKey, JSON.stringify(fresh));
+      } catch {
+        /* unavailable storage */
+      }
+      return fresh;
+    }
+    const stored = readStoredFlowAttribution(options.storageKey);
+    if (stored.source !== undefined || stored.campaign !== undefined) {
+      return stored;
+    }
+  } else if (hasFresh) {
+    return fresh;
+  }
+
+  const fallbackSource = sanitizeFlowLabel(options.fallbackSource);
+  return fallbackSource === undefined ? {} : { source: fallbackSource };
+}
+export function clearStoredBrowserFlowAttribution(storageKey: string): void {
+  try {
+    window.sessionStorage.removeItem(storageKey);
+  } catch {
+    /* unavailable storage */
+  }
 }
 function secret(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
@@ -108,8 +221,14 @@ function createFlowClient(options: AnalyticsFlowClientOptions): AnalyticsFlowCli
   let queue = Promise.resolve();
   const controllers = new Set<AbortController>();
   const key = `debugbundle:flow:${options.projectId}:${options.flowKey}`;
+  const attributionKey = `debugbundle:flow-attribution:${options.projectId}`;
+  const filterBots = options.filterBots !== false;
+  const autoAttribution = options.autoAttribution === true;
   const allowed = (): boolean =>
-    options.enabled === true && !denied && (options.consentRequired === false || consent);
+    options.enabled === true &&
+    !denied &&
+    (options.consentRequired === false || consent) &&
+    !(filterBots && isAutomatedFlowBrowser());
   const load = (): State | null => {
     try {
       const raw: unknown = JSON.parse(window.sessionStorage.getItem(key) ?? "null");
@@ -148,6 +267,7 @@ function createFlowClient(options: AnalyticsFlowClientOptions): AnalyticsFlowCli
   const clear = (): void => {
     try {
       window.sessionStorage.removeItem(key);
+      if (autoAttribution) window.sessionStorage.removeItem(attributionKey);
     } catch {
       /* unavailable storage */
     }
@@ -265,8 +385,11 @@ function createFlowClient(options: AnalyticsFlowClientOptions): AnalyticsFlowCli
     withdraw,
     start(stepKey, attribution = {}) {
       return schedule(false, async (epoch) => {
-        const fields = readAttribution(attribution);
-        if (!allowed() || !stepPattern.test(stepKey) || fields === null) return false;
+        const explicitFields = readAttribution(attribution);
+        if (!allowed() || !stepPattern.test(stepKey) || explicitFields === null) return false;
+        const fields = autoAttribution
+          ? { ...readBrowserFlowAttribution({ storageKey: attributionKey }), ...explicitFields }
+          : explicitFields;
         let state = load();
         if (state && !state.pendingStep && !state.pendingToken) return true;
         if (state?.pendingToken || (state?.pendingStep && state.pendingStep !== stepKey))

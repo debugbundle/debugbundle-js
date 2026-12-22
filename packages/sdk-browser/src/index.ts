@@ -956,5 +956,13 @@ export function createDebugBundleBrowserSdk(): DebugBundleBrowserEvidenceSdk {
   return new BrowserSdk();
 }
 
-export { createAnalyticsFlowClient } from "./analytics-flows.js";
-export type { AnalyticsFlowClient, AnalyticsFlowClientOptions } from "./analytics-flows.js";
+export {
+  clearStoredBrowserFlowAttribution,
+  createAnalyticsFlowClient,
+  readBrowserFlowAttribution
+} from "./analytics-flows.js";
+export type {
+  AnalyticsFlowAttribution,
+  AnalyticsFlowClient,
+  AnalyticsFlowClientOptions
+} from "./analytics-flows.js";

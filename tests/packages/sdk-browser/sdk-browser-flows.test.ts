@@ -1,6 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
 import {
+  clearStoredBrowserFlowAttribution,
   createAnalyticsFlowClient,
+  readBrowserFlowAttribution,
   type AnalyticsFlowClientOptions
 } from "../../../packages/sdk-browser/src/analytics-flows.js";
 
@@ -230,4 +232,65 @@ it("rejects oversized capture responses and non-acknowledged steps", async () =>
   expect(await flow.start("auth")).toBe(true);
   request.mockResolvedValueOnce(new Response(JSON.stringify({ recorded: false })));
   expect(await flow.step("login")).toBe(false);
+});
+it("derives safe utm and external referrer attribution, persists across tab redirects, and clears on withdrawal", async () => {
+  const { options, request, values } = setup();
+  window.location.href = "https://app.customer.test/signup?utm_source=chatgpt.com&utm_campaign=launch-q4";
+  vi.stubGlobal("document", { referrer: "https://github.com/debugbundle/debugbundle" });
+  expect(
+    readBrowserFlowAttribution({ storageKey: "test:attr", fallbackSource: "direct" })
+  ).toEqual({ source: "chatgpt.com", campaign: "launch-q4" });
+
+  // After OAuth redirect, URL loses UTMs and referrer becomes same-origin or empty,
+  // but tab storage retains the original landing attribution.
+  window.location.href = "https://app.customer.test/dashboard";
+  vi.stubGlobal("document", { referrer: "https://app.customer.test/login" });
+  expect(
+    readBrowserFlowAttribution({ storageKey: "test:attr", fallbackSource: "direct" })
+  ).toEqual({ source: "chatgpt.com", campaign: "launch-q4" });
+
+  clearStoredBrowserFlowAttribution("test:attr");
+  expect(
+    readBrowserFlowAttribution({ storageKey: "test:attr", fallbackSource: "direct" })
+  ).toEqual({ source: "direct" });
+
+  // External referrer hostname is used when utm_source is absent.
+  vi.stubGlobal("document", { referrer: "https://news.ycombinator.com/item?id=12345" });
+  const flow = createAnalyticsFlowClient({
+    ...options,
+    consentRequired: false,
+    autoAttribution: true
+  });
+  expect(await flow.start("auth")).toBe(true);
+  expect(JSON.parse(request.mock.calls[0]![1].body as string)).toMatchObject({
+    step_key: "auth",
+    source: "news.ycombinator.com"
+  });
+  await flow.withdraw();
+  expect(values.size).toBe(0);
+});
+it("filters automated webdriver and crawler browsers in flow capture while still scrubbing handoff fragments", async () => {
+  const { options, request, replaceState } = setup();
+  vi.stubGlobal("navigator", {
+    webdriver: true,
+    userAgent: "Mozilla/5.0 (compatible; Googlebot/2.1)"
+  });
+  window.location.href = `https://auth.customer.test/login#dbflow=${"a".repeat(43)}`;
+  const flow = createAnalyticsFlowClient({ ...options, consentRequired: false });
+  expect(await flow.arrive()).toBe(false);
+  expect(replaceState).toHaveBeenCalledWith(
+    { router: 1 },
+    "",
+    "https://auth.customer.test/login"
+  );
+  expect(await flow.start("auth")).toBe(false);
+  expect(request).not.toHaveBeenCalled();
+
+  const allowBots = createAnalyticsFlowClient({
+    ...options,
+    consentRequired: false,
+    filterBots: false
+  });
+  expect(await allowBots.start("auth")).toBe(true);
+  expect(request).toHaveBeenCalledTimes(1);
 });

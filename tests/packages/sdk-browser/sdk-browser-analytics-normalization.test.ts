@@ -6,15 +6,20 @@ import {
   buildAnalyticsDimensions,
   getAnalyticsProjectTokenFields,
   getStructuralActionKey,
+  isAutomatedAnalyticsBrowser,
   isDeadClickCandidate,
   normalizeAnalyticsPrivacyMode,
   normalizeAnalyticsRoute,
   normalizeAnalyticsSignal,
   omitBuiltInAnalyticsDimensions,
+  removeStoredAnalyticsSession,
   removeStoredAnalyticsVisitor,
+  resolveStandardAnalyticsSession,
   resolveStandardAnalyticsVisitor,
-  sanitizeAnalyticsCustomDimensions
+  sanitizeAnalyticsCustomDimensions,
+  touchStoredAnalyticsSession
 } from "../../../packages/sdk-browser/src/analytics-normalization.js";
+import { parseBrowserIdentity, parseOsIdentity } from "../../../packages/sdk-browser/src/runtime.js";
 import type { ActiveConfig, BrowserDeviceInfo } from "../../../packages/sdk-browser/src/types.js";
 
 afterEach(() => {
@@ -220,5 +225,106 @@ describe("sdk-browser analytics normalization", () => {
     await expect(resolveStandardAnalyticsVisitor("project-token")).resolves.toBeNull();
     vi.stubGlobal("localStorage", undefined);
     removeStoredAnalyticsVisitor("missing");
+  });
+
+  it("identifies modern browsers, Linux, ChromeOS, and automated/bot browsers", () => {
+    expect(
+      parseBrowserIdentity("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36 Edg/131.0.2903.51")
+    ).toEqual({ name: "Edge", version: "131.0.2903.51" });
+    expect(
+      parseBrowserIdentity("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36 OPR/116.0.0.0")
+    ).toEqual({ name: "Opera", version: "116.0.0.0" });
+    expect(
+      parseBrowserIdentity("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 SamsungBrowser/26.0 Chrome/122.0.0.0 Mobile Safari/537.36")
+    ).toEqual({ name: "Samsung Internet", version: "26.0" });
+    expect(
+      parseBrowserIdentity("Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 CriOS/131.0.0.0 Mobile/15E148 Safari/604.1")
+    ).toEqual({ name: "Chrome", version: "131.0.0.0" });
+    expect(
+      parseBrowserIdentity("Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 FxiOS/132.0 Mobile/15E148 Safari/605.1.15")
+    ).toEqual({ name: "Firefox", version: "132.0" });
+
+    expect(parseOsIdentity("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0")).toEqual({
+      name: "Linux",
+      version: null
+    });
+    expect(parseOsIdentity("Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 Chrome/131.0.0.0")).toEqual({
+      name: "ChromeOS",
+      version: "14541.0.0"
+    });
+    expect(parseOsIdentity("Mozilla/5.0 (Linux; Android 14.0; Pixel 8) Chrome/131.0.0.0")).toEqual({
+      name: "Android",
+      version: "14.0"
+    });
+    expect(parseOsIdentity("Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) Safari/604.1")).toEqual({
+      name: "iOS",
+      version: "17.4"
+    });
+
+    const baseDevice: BrowserDeviceInfo = {
+      user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0 Safari/537.36",
+      os: { name: "macOS", version: "10.15.7" },
+      browser: { name: "Chrome", version: "131.0.0.0" },
+      device_type: "desktop",
+      screen: { width: 1440, height: 900 },
+      viewport: { width: 1280, height: 800 },
+      device_pixel_ratio: 2,
+      touch_capable: false,
+      language: "en-US",
+      connection_type: null,
+      color_scheme_preference: null
+    };
+    expect(isAutomatedAnalyticsBrowser(baseDevice)).toBe(false);
+    expect(isAutomatedAnalyticsBrowser({ ...baseDevice, automated: true })).toBe(true);
+    expect(
+      isAutomatedAnalyticsBrowser({ ...baseDevice, user_agent: "Mozilla/5.0 (compatible; Googlebot/2.1)" })
+    ).toBe(true);
+    expect(
+      isAutomatedAnalyticsBrowser({ ...baseDevice, user_agent: "Mozilla/5.0 HeadlessChrome/131.0.0.0" })
+    ).toBe(true);
+  });
+
+  it("creates, resumes, expires, and removes tab-scoped standard analytics sessions", async () => {
+    const values = new Map<string, string>();
+    const sessionStorage = {
+      getItem: vi.fn((key: string) => values.get(key) ?? null),
+      setItem: vi.fn((key: string, value: string) => {
+        values.set(key, value);
+      }),
+      removeItem: vi.fn((key: string) => {
+        values.delete(key);
+      })
+    };
+    vi.stubGlobal("crypto", {
+      randomUUID: () => "00000000-0000-4000-8000-000000000999",
+      subtle: { digest: webcrypto.subtle.digest.bind(webcrypto.subtle) }
+    });
+    vi.stubGlobal("sessionStorage", sessionStorage);
+
+    const started = await resolveStandardAnalyticsSession("project-token", "00000000-0000-4000-8000-000000000111", 1_000_000);
+    expect(started).toMatchObject({
+      sessionId: "00000000-0000-4000-8000-000000000111",
+      resumed: false
+    });
+
+    const resumed = await resolveStandardAnalyticsSession("project-token", "00000000-0000-4000-8000-000000000222", 1_000_000 + 60_000);
+    expect(resumed).toMatchObject({
+      sessionId: "00000000-0000-4000-8000-000000000111",
+      resumed: true
+    });
+
+    touchStoredAnalyticsSession(started!.storageKey, started!.sessionId, 1_000_000 + 120_000);
+    const expired = await resolveStandardAnalyticsSession(
+      "project-token",
+      "00000000-0000-4000-8000-000000000333",
+      1_000_000 + 120_000 + 31 * 60_000
+    );
+    expect(expired).toMatchObject({
+      sessionId: "00000000-0000-4000-8000-000000000333",
+      resumed: false
+    });
+
+    removeStoredAnalyticsSession(started!.storageKey);
+    expect(sessionStorage.removeItem).toHaveBeenCalledWith(started!.storageKey);
   });
 });

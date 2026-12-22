@@ -128,8 +128,16 @@ export function getCryptoSource(): BrowserCryptoSource | null {
 }
 
 export function getLocalStorageSource(): BrowserStorageSource | null {
+  return readStorageSource("localStorage");
+}
+
+export function getSessionStorageSource(): BrowserStorageSource | null {
+  return readStorageSource("sessionStorage");
+}
+
+function readStorageSource(key: "localStorage" | "sessionStorage"): BrowserStorageSource | null {
   try {
-    const candidate = (globalThis as Record<string, unknown>)["localStorage"];
+    const candidate = (globalThis as Record<string, unknown>)[key];
     if (
       candidate === null ||
       typeof candidate !== "object" ||
@@ -864,12 +872,27 @@ export function parseBrowserIdentity(userAgent: string | null): { name: string; 
     return { name: "Unknown", version: "0" };
   }
 
-  const chromeMatch = /Chrome\/([\d.]+)/.exec(userAgent);
+  const edgeMatch = /Edg(?:A|iOS)?\/([\d.]+)/.exec(userAgent);
+  if (edgeMatch !== null) {
+    return { name: "Edge", version: edgeMatch[1] ?? "0" };
+  }
+
+  const operaMatch = /(?:OPR|Opera)\/([\d.]+)/.exec(userAgent);
+  if (operaMatch !== null) {
+    return { name: "Opera", version: operaMatch[1] ?? "0" };
+  }
+
+  const samsungMatch = /SamsungBrowser\/([\d.]+)/.exec(userAgent);
+  if (samsungMatch !== null) {
+    return { name: "Samsung Internet", version: samsungMatch[1] ?? "0" };
+  }
+
+  const chromeMatch = /(?:Chrome|CriOS)\/([\d.]+)/.exec(userAgent);
   if (chromeMatch !== null) {
     return { name: "Chrome", version: chromeMatch[1] ?? "0" };
   }
 
-  const firefoxMatch = /Firefox\/([\d.]+)/.exec(userAgent);
+  const firefoxMatch = /(?:Firefox|FxiOS)\/([\d.]+)/.exec(userAgent);
   if (firefoxMatch !== null) {
     return { name: "Firefox", version: firefoxMatch[1] ?? "0" };
   }
@@ -887,6 +910,29 @@ export function parseOsIdentity(userAgent: string | null): { name: string | null
     return { name: null, version: null };
   }
 
+  const iosMatch = /OS ([\d_]+) like Mac OS X/.exec(userAgent);
+  if (iosMatch !== null) {
+    return {
+      name: "iOS",
+      version: (iosMatch[1] ?? "").replaceAll("_", ".") || null
+    };
+  }
+
+  const androidMatch = /Android ([\d.]+)/.exec(userAgent);
+  if (androidMatch !== null) {
+    return { name: "Android", version: androidMatch[1] ?? null };
+  }
+
+  const windowsMatch = /Windows NT ([\d.]+)/.exec(userAgent);
+  if (windowsMatch !== null) {
+    return { name: "Windows", version: windowsMatch[1] ?? null };
+  }
+
+  const chromeOsMatch = /CrOS\s+\S+\s+([\d.]+)/.exec(userAgent);
+  if (chromeOsMatch !== null || /\bCrOS\b/.test(userAgent)) {
+    return { name: "ChromeOS", version: chromeOsMatch?.[1] ?? null };
+  }
+
   const macMatch = /Mac OS X ([\d_]+)/.exec(userAgent);
   if (macMatch !== null) {
     return {
@@ -895,22 +941,8 @@ export function parseOsIdentity(userAgent: string | null): { name: string | null
     };
   }
 
-  const windowsMatch = /Windows NT ([\d.]+)/.exec(userAgent);
-  if (windowsMatch !== null) {
-    return { name: "Windows", version: windowsMatch[1] ?? null };
-  }
-
-  const androidMatch = /Android ([\d.]+)/.exec(userAgent);
-  if (androidMatch !== null) {
-    return { name: "Android", version: androidMatch[1] ?? null };
-  }
-
-  const iosMatch = /OS ([\d_]+) like Mac OS X/.exec(userAgent);
-  if (iosMatch !== null) {
-    return {
-      name: "iOS",
-      version: (iosMatch[1] ?? "").replaceAll("_", ".") || null
-    };
+  if (/\bLinux\b/i.test(userAgent)) {
+    return { name: "Linux", version: null };
   }
 
   return { name: null, version: null };

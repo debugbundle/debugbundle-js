@@ -710,4 +710,225 @@ describe("sdk-browser", () => {
     expect(browserFixtures.getAnalyticsEvents(transport).map((event) => event.payload.kind)).toEqual(["action"]);
   });
 
+  it("supports manual SPA routeChange with previous_route transitions and fail-closed normalizeRoute", async (): Promise<void> => {
+    browserFixtures.installBrowserGlobals();
+    const transport = vi.fn().mockResolvedValue({ status: 202 });
+    const sdk = browserFixtures.createDebugBundleBrowserSdk();
+    browserFixtures.activeSdks.push(sdk);
+
+    sdk.init({
+      projectToken: "dbundle_proj_browser",
+      service: "app-web",
+      environment: "production",
+      flushInterval: 60_000,
+      transport,
+      analytics: {
+        enabled: true,
+        trackPageViews: false,
+        trackRouteChanges: false,
+        trackSessions: false,
+        normalizeRoute: (path) => {
+          if (path.includes("secret-fail")) throw new Error("boom");
+          if (path.includes("/private/")) return null;
+          return path.replace(/^\/projects\/[^/]+/, "/projects/:projectId");
+        }
+      }
+    });
+
+    sdk.analytics.routeChange({ path: "/projects/abc-123" });
+    sdk.analytics.routeChange({ path: "/projects/xyz-789" }); // same normalized path -> no-op
+    sdk.analytics.routeChange({ path: "/private/hidden" }); // null -> fail closed
+    sdk.analytics.routeChange({ path: "/secret-fail" }); // throws -> fail closed
+    sdk.analytics.routeChange({ path: "/projects/abc-123/incidents" });
+    await sdk.flush();
+
+    const events = browserFixtures.getAnalyticsEvents(transport);
+    expect(events.map((event) => event.payload.kind)).toEqual(["page_view", "route_change"]);
+    expect(events[0]?.payload.route?.normalized_path).toBe("/projects/:projectId");
+    expect(events[1]?.payload.route?.normalized_path).toBe("/projects/:projectId/incidents");
+    expect(events[1]?.payload.previous_route?.normalized_path).toBe("/projects/:projectId");
+  });
+
+  it("filters automated webdriver and crawler analytics by default without affecting debug capture", async (): Promise<void> => {
+    browserFixtures.installBrowserGlobals();
+    (globalThis.navigator as unknown as { webdriver?: boolean }).webdriver = true;
+    const transport = vi.fn().mockResolvedValue({ status: 202 });
+    const sdk = browserFixtures.createDebugBundleBrowserSdk();
+    browserFixtures.activeSdks.push(sdk);
+
+    sdk.init({
+      projectToken: "dbundle_proj_browser",
+      service: "site-web",
+      environment: "production",
+      flushInterval: 60_000,
+      transport,
+      analytics: {
+        enabled: true
+      }
+    });
+
+    sdk.analytics.pageView({ path: "/docs" });
+    sdk.captureException(new Error("visible bug"));
+    await sdk.flush();
+
+    expect(browserFixtures.getAnalyticsEvents(transport)).toHaveLength(0);
+    expect(transport).toHaveBeenCalledTimes(1);
+
+    const optOutTransport = vi.fn().mockResolvedValue({ status: 202 });
+    const optOutSdk = browserFixtures.createDebugBundleBrowserSdk();
+    browserFixtures.activeSdks.push(optOutSdk);
+    optOutSdk.init({
+      projectToken: "dbundle_proj_browser",
+      service: "site-web",
+      environment: "production",
+      flushInterval: 60_000,
+      transport: optOutTransport,
+      analytics: {
+        enabled: true,
+        trackSessions: false,
+        filterBots: false
+      }
+    });
+    await optOutSdk.flush();
+    expect(browserFixtures.getAnalyticsEvents(optOutTransport).map((event) => event.payload.kind)).toEqual([
+      "page_view"
+    ]);
+  });
+
+  it("reuses tab-scoped standard analytics session across page reloads without duplicating session_start", async (): Promise<void> => {
+    browserFixtures.installBrowserGlobals();
+    const sessionStore = new Map<string, string>();
+    const localStore = new Map<string, string>();
+    vi.stubGlobal("sessionStorage", {
+      getItem: (key: string) => sessionStore.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        sessionStore.set(key, value);
+      },
+      removeItem: (key: string) => {
+        sessionStore.delete(key);
+      }
+    });
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => localStore.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        localStore.set(key, value);
+      },
+      removeItem: (key: string) => {
+        localStore.delete(key);
+      }
+    });
+
+    const firstTransport = vi.fn().mockResolvedValue({ status: 202 });
+    const firstSdk = browserFixtures.createDebugBundleBrowserSdk();
+    browserFixtures.activeSdks.push(firstSdk);
+    firstSdk.init({
+      projectToken: "dbundle_proj_browser",
+      service: "app-web",
+      environment: "production",
+      flushInterval: 60_000,
+      transport: firstTransport,
+      analytics: {
+        enabled: true,
+        privacyMode: "standard",
+        trackPageViews: true,
+        trackSessions: true
+      }
+    });
+    await browserFixtures.settleAsyncInit();
+    await vi.waitFor(async () => {
+      await firstSdk.flush();
+      expect(browserFixtures.getAnalyticsEvents(firstTransport)).toHaveLength(2);
+    });
+    const firstEvents = browserFixtures.getAnalyticsEvents(firstTransport);
+    expect(firstEvents.map((event) => event.payload.kind)).toEqual(["session_start", "page_view"]);
+    const firstSessionId = firstEvents[0]!.correlation.session_id;
+
+    const secondTransport = vi.fn().mockResolvedValue({ status: 202 });
+    const secondSdk = browserFixtures.createDebugBundleBrowserSdk();
+    browserFixtures.activeSdks.push(secondSdk);
+    secondSdk.init({
+      projectToken: "dbundle_proj_browser",
+      service: "app-web",
+      environment: "production",
+      flushInterval: 60_000,
+      transport: secondTransport,
+      analytics: {
+        enabled: true,
+        privacyMode: "standard",
+        trackPageViews: true,
+        trackSessions: true
+      }
+    });
+    await browserFixtures.settleAsyncInit();
+    await vi.waitFor(async () => {
+      await secondSdk.flush();
+      expect(browserFixtures.getAnalyticsEvents(secondTransport)).toHaveLength(1);
+    });
+    const secondEvents = browserFixtures.getAnalyticsEvents(secondTransport);
+    expect(secondEvents.map((event) => event.payload.kind)).toEqual(["page_view"]);
+    expect(secondEvents[0]!.correlation.session_id).toBe(firstSessionId);
+
+    secondSdk.analytics.setConsent(false);
+    expect(sessionStore.size).toBe(0);
+    expect(localStore.size).toBe(0);
+  });
+
+  it("preserves FIFO ordering of setContext and routeChange queued during deferred startup", async (): Promise<void> => {
+    const globals = browserFixtures.installBrowserGlobals();
+    let resolveConfig!: (response: unknown) => void;
+    const configPromise = new Promise((resolve) => {
+      resolveConfig = resolve;
+    });
+    globals.fetchMock.mockReturnValueOnce(configPromise);
+    const transport = vi.fn().mockResolvedValue({ status: 202 });
+    const sdk = browserFixtures.createDebugBundleBrowserSdk();
+    browserFixtures.activeSdks.push(sdk);
+
+    sdk.init({
+      projectToken: "dbundle_proj_browser",
+      service: "app-web",
+      environment: "production",
+      flushInterval: 60_000,
+      transport,
+      analytics: {
+        enabled: true,
+        trackPageViews: false,
+        trackSessions: true
+      }
+    });
+
+    sdk.analytics.setContext({ auth_state: "authenticated" });
+    sdk.analytics.routeChange({ path: "/projects/:projectId" });
+    sdk.analytics.routeChange({ path: "/projects/:projectId/analytics" });
+    resolveConfig({
+      ok: true,
+      status: 200,
+      json: vi.fn().mockResolvedValue({
+        probes_enabled: false,
+        remote_probes_enabled: false,
+        active_probes: [],
+        capture_policy: {},
+        capture_rules: [],
+        analytics: {
+          enabled: true,
+          privacy_mode: "strict",
+          consent_required: false,
+          capture_page_views: true,
+          capture_route_changes: true,
+          capture_actions: false,
+          capture_friction_signals: true
+        }
+      })
+    });
+    await browserFixtures.settleAsyncInit();
+    await sdk.flush();
+
+    const events = browserFixtures.getAnalyticsEvents(transport);
+    expect(events.map((event) => event.payload.kind)).toEqual(["session_start", "page_view", "route_change"]);
+    expect(events[0]?.payload.dimensions.auth_state).toBe("anonymous");
+    expect(events[1]?.payload.dimensions.auth_state).toBe("authenticated");
+    expect(events[2]?.payload.dimensions.auth_state).toBe("authenticated");
+    expect(events[2]?.payload.previous_route?.normalized_path).toBe("/projects/:projectId");
+  });
+
 });

@@ -450,6 +450,8 @@ export interface DebugBundleBrowserAnalyticsConfig {
   trackReferrers?: boolean;
   trackActions?: boolean;
   trackFrictionSignals?: boolean;
+  filterBots?: boolean;
+  normalizeRoute?: (path: string) => string | null;
   sampleRate?: number;
   journeySampleRate?: number;
 }
@@ -462,6 +464,7 @@ export interface DebugBundleBrowserAnalyticsPageViewInput {
 export interface DebugBundleBrowserAnalytics {
   setConsent(value: boolean): void;
   pageView(input?: DebugBundleBrowserAnalyticsPageViewInput): void;
+  routeChange(input?: DebugBundleBrowserAnalyticsPageViewInput): void;
   track(name: string, dimensions?: Record<string, unknown>): void;
   funnel(name: string, step: string, dimensions?: Record<string, unknown>): void;
   convert(name: string, dimensions?: Record<string, unknown>): void;

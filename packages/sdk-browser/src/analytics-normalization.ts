@@ -1,9 +1,11 @@
+import { classifyCaptureRuleClientFromUserAgent } from "@debugbundle/shared-types";
 import {
   createBrowserTraceId,
   getCryptoSource,
   getDocumentSource,
   getLocalStorageSource,
-  getLocationSource
+  getLocationSource,
+  getSessionStorageSource
 } from "./runtime.js";
 import type {
   ActiveConfig,
@@ -40,6 +42,9 @@ const STRUCTURAL_ACTION_KEYS_BY_ROLE: Record<string, string> = {
 const STRUCTURAL_INPUT_TYPES = new Set(["button", "checkbox", "radio", "reset", "submit"]);
 const NON_FRICTION_CONTROL_TAGS = new Set(["input", "textarea", "select", "option", "label"]);
 const STANDARD_VISITOR_STORAGE_PREFIX = "debugbundle.analytics.visitor.v1";
+const STANDARD_SESSION_STORAGE_PREFIX = "debugbundle.analytics.session.v1";
+const STANDARD_SESSION_TIMEOUT_MS = 30 * 60_000;
+const SESSION_ID_PATTERN = /^[a-f0-9-]{16,128}$/i;
 const BUILT_IN_DIMENSION_KEYS = new Set([
   "auth_state",
   "device_type",
@@ -61,6 +66,22 @@ const BUILT_IN_DIMENSION_KEYS = new Set([
 export interface StandardAnalyticsVisitor {
   storageKey: string;
   visitorIdHash: string;
+}
+
+export interface StandardAnalyticsSession {
+  storageKey: string;
+  sessionId: string;
+  resumed: boolean;
+}
+
+export function isAutomatedAnalyticsBrowser(device: BrowserDeviceInfo | null): boolean {
+  if (device === null) {
+    return false;
+  }
+  if (device.automated === true) {
+    return true;
+  }
+  return classifyCaptureRuleClientFromUserAgent(device.user_agent).client_kind === "bot";
 }
 
 export async function resolveStandardAnalyticsVisitor(
@@ -86,6 +107,82 @@ export async function resolveStandardAnalyticsVisitor(
 export function removeStoredAnalyticsVisitor(storageKey: string): void {
   try {
     getLocalStorageSource()?.removeItem(storageKey);
+  } catch {
+    // Storage access must never affect host application behavior.
+  }
+}
+
+export async function resolveStandardAnalyticsSession(
+  projectToken: string,
+  fallbackSessionId: string,
+  nowMs: number = Date.now(),
+  onStorageKeyResolved?: (storageKey: string) => void
+): Promise<StandardAnalyticsSession | null> {
+  const storage = getSessionStorageSource();
+  if (storage === null) {
+    return null;
+  }
+  const projectScopeHash = await hashAnalyticsValue(projectToken);
+  if (projectScopeHash === null) {
+    return null;
+  }
+
+  const storageKey = `${STANDARD_SESSION_STORAGE_PREFIX}.${projectScopeHash.slice("sha256:".length)}`;
+  onStorageKeyResolved?.(storageKey);
+
+  try {
+    const raw = storage.getItem(storageKey);
+    if (typeof raw === "string") {
+      const parsed: unknown = JSON.parse(raw);
+      if (
+        parsed !== null &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        typeof (parsed as Record<string, unknown>)["id"] === "string" &&
+        SESSION_ID_PATTERN.test((parsed as Record<string, unknown>)["id"] as string) &&
+        typeof (parsed as Record<string, unknown>)["lastActivityAtMs"] === "number"
+      ) {
+        const lastActivityAtMs = (parsed as Record<string, unknown>)["lastActivityAtMs"] as number;
+        const id = (parsed as Record<string, unknown>)["id"] as string;
+        if (
+          Number.isFinite(lastActivityAtMs) &&
+          lastActivityAtMs <= nowMs + 60_000 &&
+          nowMs - lastActivityAtMs <= STANDARD_SESSION_TIMEOUT_MS
+        ) {
+          storage.setItem(storageKey, JSON.stringify({ id, lastActivityAtMs: nowMs }));
+          return { storageKey, sessionId: id, resumed: true };
+        }
+      }
+    }
+
+    const sessionId = SESSION_ID_PATTERN.test(fallbackSessionId)
+      ? fallbackSessionId
+      : createBrowserTraceId();
+    storage.setItem(storageKey, JSON.stringify({ id: sessionId, lastActivityAtMs: nowMs }));
+    return { storageKey, sessionId, resumed: false };
+  } catch {
+    return null;
+  }
+}
+
+export function touchStoredAnalyticsSession(
+  storageKey: string,
+  sessionId: string,
+  nowMs: number = Date.now()
+): void {
+  try {
+    getSessionStorageSource()?.setItem(
+      storageKey,
+      JSON.stringify({ id: sessionId, lastActivityAtMs: nowMs })
+    );
+  } catch {
+    // Storage access must never affect host application behavior.
+  }
+}
+
+export function removeStoredAnalyticsSession(storageKey: string): void {
+  try {
+    getSessionStorageSource()?.removeItem(storageKey);
   } catch {
     // Storage access must never affect host application behavior.
   }

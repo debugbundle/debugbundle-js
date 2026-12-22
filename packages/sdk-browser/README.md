@@ -330,9 +330,19 @@ edits or reactivation start a new version. Reports use only the current version.
 The public `createAnalyticsFlowClient` helper is available in Browser SDK 3.1.0 and later.
 Enable project analytics first. This separate helper uses direct API transport with a
 public project token; it does not inherit another SDK instance's consent or relay.
+By default `filterBots` is `true` (skipping automated/crawler browsers while still scrubbing
+handoff URL fragments). Pass `autoAttribution: true` or call `readBrowserFlowAttribution()`
+to attach safe `utm_source` / external referrer hostname and `utm_campaign` labels automatically.
+For manual SPA analytics routing with normalized templates, use `sdk.analytics.routeChange({ path })`
+or `analytics.normalizeRoute` so only the initial view counts as an entrance and later navigations
+record route transitions; in `standard` mode, tab-scoped session continuity keeps reloads and OAuth
+roundtrips in one session until consent is withdrawn or 30 minutes of inactivity elapse.
 
 ```ts
-import { createAnalyticsFlowClient } from '@debugbundle/sdk-browser';
+import {
+  createAnalyticsFlowClient,
+  readBrowserFlowAttribution
+} from '@debugbundle/sdk-browser';
 
 const flow = createAnalyticsFlowClient({
   endpoint: 'https://api.debugbundle.com',

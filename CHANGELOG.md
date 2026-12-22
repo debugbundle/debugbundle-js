@@ -7,6 +7,21 @@ is required for the migrated SDK dependency graph.
 
 ## [Unreleased]
 
+## [3.6.0] - 2026-12-22
+
+### Added
+
+- Add `analytics.routeChange(input?)` for manual SPA route transitions (emits `page_view` on first call and `route_change` with `previous_route` and backtrack friction on subsequent distinct paths).
+- Add fail-closed `analytics.normalizeRoute?: (path: string) => string | null` for both automatic and manual route views.
+- Add `filterBots` (default `true`) on both Browser analytics and `createAnalyticsFlowClient` to suppress automated `navigator.webdriver` and crawler traffic without affecting debug capture, `#dbflow=` cleanup, or `withdraw()`.
+- Add opt-in `autoAttribution` (default `false`) on `createAnalyticsFlowClient` and export `readBrowserFlowAttribution` and `clearStoredBrowserFlowAttribution` helpers for sanitized UTM/referrer attribution.
+
+### Changed
+
+- Add 30-minute sliding tab-scoped session continuity in `sessionStorage` for `standard` analytics mode so reloads and OAuth redirects remain in a single session; cleared on `setConsent(false)` or remote `strict` mode.
+- Expand browser and OS User-Agent parsing (Edge, Opera, Samsung Internet, iOS `CriOS`/`FxiOS`, ChromeOS).
+- Advance `@debugbundle/sdk-node` with the version-aligned family (`3.6.0`); Node runtime APIs remain unchanged and compatible with published `@debugbundle/shared-types@3.13.0` and `@debugbundle/redaction@2.9.0`.
+
 ## [3.5.0] - 2026-12-14
 
 - Tag browser telemetry with `device.automated: true` when `navigator.webdriver === true`, and add the opt-in `captureResourceErrors` configuration option on `@debugbundle/sdk-browser` (default `true`) to disable passive asset load error capture when desired.

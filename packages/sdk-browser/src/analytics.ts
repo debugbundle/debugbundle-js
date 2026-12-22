@@ -7,14 +7,18 @@ import {
   buildAnalyticsDimensions,
   getAnalyticsProjectTokenFields,
   getStructuralActionKey,
+  isAutomatedAnalyticsBrowser,
   isDeadClickCandidate,
   normalizeAnalyticsPrivacyMode,
   normalizeAnalyticsRoute,
   normalizeAnalyticsSignal,
   omitBuiltInAnalyticsDimensions,
+  removeStoredAnalyticsSession,
   removeStoredAnalyticsVisitor,
+  resolveStandardAnalyticsSession,
   resolveStandardAnalyticsVisitor,
-  sanitizeAnalyticsCustomDimensions
+  sanitizeAnalyticsCustomDimensions,
+  touchStoredAnalyticsSession
 } from "./analytics-normalization.js";
 import {
   SDK_NAME,
@@ -48,14 +52,18 @@ interface BrowserAnalyticsActiveConfig {
   captureActions: boolean;
   trackActions: boolean;
   trackFrictionSignals: boolean;
+  normalizeRoute: ((path: string) => string | null) | null;
   sampleRate: number;
   sessionId: string;
+  sessionStorageKey: string | null;
+  sessionResumed: boolean;
   sessionStartedAtMs: number;
   sessionPageviews: number;
   captureReady: boolean;
   pendingCaptures: Array<() => void>;
   visitorIdHash: string | null;
   visitorStorageKey: string | null;
+  standardIdentityInitialized: boolean;
   visitorInitializationPending: boolean;
   pendingEvents: BrowserAnalyticsEventEnvelope[];
   userIdHash: string | null;
@@ -95,6 +103,9 @@ export class BrowserAnalyticsController {
     },
     pageView: (input = {}) => {
       this.captureWhenReady(() => this.capturePageView(input, "page_view"));
+    },
+    routeChange: (input = {}) => {
+      this.captureWhenReady(() => this.captureManualRouteChange(input));
     },
     track: (name, dimensions = {}) => {
       this.captureWhenReady(() => this.captureSignal("action", { action_key: name }, dimensions));
@@ -136,6 +147,12 @@ export class BrowserAnalyticsController {
       return;
     }
 
+    if (config?.filterBots !== false && isAutomatedAnalyticsBrowser(this.host.getDeviceInfo())) {
+      this.active = null;
+      this.lastRoute = null;
+      return;
+    }
+
     const sampleRate = normalizeSampleRate(config?.sampleRate, 1);
     if (sampleRate <= 0 || Math.random() > sampleRate) {
       this.active = null;
@@ -158,14 +175,18 @@ export class BrowserAnalyticsController {
       captureActions: true,
       trackActions: config?.trackActions === true,
       trackFrictionSignals: config?.trackFrictionSignals !== false,
+      normalizeRoute: typeof config?.normalizeRoute === "function" ? config.normalizeRoute : null,
       sampleRate,
       sessionId: this.host.getSessionId(),
+      sessionStorageKey: null,
+      sessionResumed: false,
       sessionStartedAtMs: Date.now(),
       sessionPageviews: 0,
       captureReady: options.deferCapture !== true,
       pendingCaptures: [],
       visitorIdHash: null,
       visitorStorageKey: null,
+      standardIdentityInitialized: false,
       visitorInitializationPending: false,
       pendingEvents: [],
       userIdHash: null,
@@ -202,7 +223,7 @@ export class BrowserAnalyticsController {
   }
 
   public captureSessionStart(): void {
-    if (this.active?.trackSessions !== true) {
+    if (this.active?.trackSessions !== true || this.active.sessionResumed) {
       return;
     }
 
@@ -320,8 +341,50 @@ export class BrowserAnalyticsController {
     });
   }
 
-  private capturePageView(input: DebugBundleBrowserAnalyticsPageViewInput, kind: "page_view" | "route_change"): void {
-    const route = normalizeAnalyticsRoute(input.path ?? this.host.getCurrentRoute(), input.title ?? null);
+  private resolveNormalizedRoute(
+    input: DebugBundleBrowserAnalyticsPageViewInput
+  ): BrowserAnalyticsEventEnvelope["payload"]["route"] {
+    const rawPath = input.path ?? this.host.getCurrentRoute();
+    const normalizer = this.active?.normalizeRoute ?? null;
+    if (normalizer !== null) {
+      if (typeof rawPath !== "string" || rawPath.trim().length === 0) {
+        return null;
+      }
+      try {
+        const mappedPath = normalizer(rawPath);
+        if (typeof mappedPath !== "string" || mappedPath.trim().length === 0) {
+          return null;
+        }
+        return normalizeAnalyticsRoute(mappedPath, input.title ?? null);
+      } catch {
+        return null;
+      }
+    }
+
+    return normalizeAnalyticsRoute(rawPath, input.title ?? null);
+  }
+
+  private captureManualRouteChange(input: DebugBundleBrowserAnalyticsPageViewInput): void {
+    const route = this.resolveNormalizedRoute(input);
+    if (route === null) {
+      return;
+    }
+    if (this.lastRoute === null) {
+      this.capturePageView(input, "page_view", route);
+      return;
+    }
+    if (route.normalized_path === this.lastRoute.normalized_path) {
+      return;
+    }
+    this.capturePageView(input, "route_change", route);
+  }
+
+  private capturePageView(
+    input: DebugBundleBrowserAnalyticsPageViewInput,
+    kind: "page_view" | "route_change",
+    preNormalizedRoute?: BrowserAnalyticsEventEnvelope["payload"]["route"]
+  ): void {
+    const route = preNormalizedRoute ?? this.resolveNormalizedRoute(input);
     if (route === null) {
       return;
     }
@@ -452,6 +515,9 @@ export class BrowserAnalyticsController {
       return true;
     }
 
+    if (active.sessionStorageKey !== null) {
+      touchStoredAnalyticsSession(active.sessionStorageKey, active.sessionId, Date.now());
+    }
     this.host.enqueue(event);
     return true;
   }
@@ -461,7 +527,7 @@ export class BrowserAnalyticsController {
       active.privacyMode !== "standard" ||
       !active.enabled ||
       !active.consentGranted ||
-      active.visitorIdHash !== null ||
+      active.standardIdentityInitialized ||
       active.visitorInitializationPending
     ) {
       return;
@@ -474,22 +540,41 @@ export class BrowserAnalyticsController {
 
     active.visitorInitializationPending = true;
     try {
-      const visitor = await resolveStandardAnalyticsVisitor(projectToken, (storageKey) => {
-        active.visitorStorageKey = storageKey;
-        if (this.active !== active || active.privacyMode !== "standard" || !active.consentGranted) {
-          removeStoredAnalyticsVisitor(storageKey);
+      const [visitor, session] = await Promise.all([
+        resolveStandardAnalyticsVisitor(projectToken, (storageKey) => {
+          active.visitorStorageKey = storageKey;
+          if (this.active !== active || active.privacyMode !== "standard" || !active.consentGranted) {
+            removeStoredAnalyticsVisitor(storageKey);
+          }
+        }),
+        resolveStandardAnalyticsSession(projectToken, active.sessionId, Date.now(), (storageKey) => {
+          active.sessionStorageKey = storageKey;
+          if (this.active !== active || active.privacyMode !== "standard" || !active.consentGranted) {
+            removeStoredAnalyticsSession(storageKey);
+          }
+        })
+      ]);
+      const stillAllowed =
+        this.active === active && active.privacyMode === "standard" && active.consentGranted;
+      if (visitor !== null) {
+        active.visitorStorageKey = visitor.storageKey;
+        if (!stillAllowed) {
+          removeStoredAnalyticsVisitor(visitor.storageKey);
+        } else {
+          active.visitorIdHash = visitor.visitorIdHash;
         }
-      });
-      if (visitor === null) {
-        return;
       }
-      active.visitorStorageKey = visitor.storageKey;
-      if (this.active !== active || active.privacyMode !== "standard" || !active.consentGranted) {
-        removeStoredAnalyticsVisitor(visitor.storageKey);
-        return;
+      if (session !== null) {
+        active.sessionStorageKey = session.storageKey;
+        if (!stillAllowed) {
+          removeStoredAnalyticsSession(session.storageKey);
+        } else {
+          active.sessionId = session.sessionId;
+          active.sessionResumed = session.resumed;
+        }
       }
-      if (this.active === active && active.privacyMode === "standard" && active.consentGranted) {
-        active.visitorIdHash = visitor.visitorIdHash;
+      if (stillAllowed) {
+        active.standardIdentityInitialized = true;
       }
     } catch {
       // Browser storage and crypto APIs are optional; analytics falls back to session-only.
@@ -505,7 +590,13 @@ export class BrowserAnalyticsController {
     if (active.visitorStorageKey !== null) {
       removeStoredAnalyticsVisitor(active.visitorStorageKey);
     }
+    if (active.sessionStorageKey !== null) {
+      removeStoredAnalyticsSession(active.sessionStorageKey);
+    }
     active.visitorIdHash = null;
+    active.sessionStorageKey = null;
+    active.sessionResumed = false;
+    active.standardIdentityInitialized = false;
     active.pendingEvents = [];
   }
 
@@ -517,6 +608,10 @@ export class BrowserAnalyticsController {
     }
 
     for (const event of pendingEvents) {
+      if (active.sessionResumed && event.payload.kind === "session_start") {
+        continue;
+      }
+      event.correlation.session_id = active.sessionId;
       event.correlation.visitor_id_hash = active.visitorIdHash;
       this.host.enqueue(event);
     }
