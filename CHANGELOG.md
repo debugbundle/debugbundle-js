@@ -7,6 +7,12 @@ is required for the migrated SDK dependency graph.
 
 ## [Unreleased]
 
+## [3.7.1] - 2026-12-25
+
+### Fixed
+
+- Accept cross-realm plain objects (such as objects created inside iframes or `node:vm` contexts and assigned in `beforeSend`) in `isPlainObject` across `@debugbundle/sdk-browser` and `@debugbundle/sdk-node`, while continuing to reject class instances, `Date`, `Map`, and other non-plain objects.
+
 ## [3.7.0] - 2026-12-25
 
 ### Added

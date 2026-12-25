@@ -1,3 +1,4 @@
+import vm from "node:vm";
 import { describe, expect, it, vi } from "vitest";
 import { createEventEnvelope, EventEnvelopeSchema, type EventEnvelope } from "@debugbundle/shared-types";
 import budgetFixture from "../../fixtures/before-send-budget.json" with { type: "json" };
@@ -6,10 +7,12 @@ import {
   applyBrowserBeforeSend,
   type BrowserBeforeSendHook
 } from "../../../packages/sdk-browser/src/before-send.js";
+import { protectBrowserEvent } from "../../../packages/sdk-browser/src/privacy.js";
 import {
   applyNodeBeforeSend,
   type NodeBeforeSendHook
 } from "../../../packages/sdk-node/src/before-send.js";
+import { protectNodeEvent } from "../../../packages/sdk-node/src/privacy.js";
 
 function createLogEvent(): EventEnvelope {
   return createEventEnvelope({
@@ -102,5 +105,45 @@ describe("beforeSend direct safety", () => {
       "sdk-node beforeSend hook failed",
       { error: "failed" }
     );
+  });
+
+  it("accepts cross-realm plain objects from beforeSend while rejecting non-plain instances", () => {
+    class CustomContext {
+      marker = "custom";
+    }
+
+    const base = createLogEvent();
+    const crossRealmContext = vm.runInNewContext("({ marker: 'ok', password: 'secret' })") as Record<string, unknown>;
+    expect(Object.getPrototypeOf(crossRealmContext)).not.toBe(Object.prototype);
+
+    const browserModified = applyBrowserBeforeSend(base, (event) => ({
+      ...event,
+      context: crossRealmContext
+    }));
+    expect(browserModified).not.toBeNull();
+    const browserProtected = protectBrowserEvent(browserModified!, []);
+    expect(browserProtected).not.toBeNull();
+    expect(browserProtected?.context?.["marker"]).toBe("ok");
+    expect(browserProtected?.context?.["password"]).toBe("[REDACTED]");
+
+    const nodeModified = applyNodeBeforeSend(
+      base,
+      (event) => ({ ...event, context: crossRealmContext }),
+      vi.fn()
+    );
+    expect(nodeModified).not.toBeNull();
+    const nodeProtected = protectNodeEvent(nodeModified!, []);
+    expect(nodeProtected).not.toBeNull();
+    expect(nodeProtected?.context?.["marker"]).toBe("ok");
+    expect(nodeProtected?.context?.["password"]).toBe("[REDACTED]");
+
+    for (const nonPlain of [new CustomContext(), new Date("2026-12-25T00:00:00.000Z"), new Map([["a", "b"]])]) {
+      const badEvent = {
+        ...base,
+        context: nonPlain as unknown as Record<string, unknown>
+      };
+      expect(protectBrowserEvent(badEvent, [])).toBeNull();
+      expect(protectNodeEvent(badEvent, [])).toBeNull();
+    }
   });
 });
