@@ -146,4 +146,36 @@ describe("beforeSend direct safety", () => {
       expect(protectNodeEvent(badEvent, [])).toBeNull();
     }
   });
+
+  it("deep-clones cross-realm nested payload objects from browser beforeSend with oversized exception_evidence", () => {
+    const oversizedCase = budgetFixture.cases.find(
+      (fixture) => fixture.id.startsWith("frontend_exception-") && fixture.outcome === "reduce"
+    );
+    expect(oversizedCase).toBeDefined();
+
+    const original = budgetFixture.original as EventEnvelope;
+    const crossRealmBrowser = vm.runInNewContext("({ name: 'fixture', version: '1' })") as Record<string, unknown>;
+    expect(Object.getPrototypeOf(crossRealmBrowser)).not.toBe(Object.prototype);
+
+    const modified = applyBrowserBeforeSend(original, () => {
+      const replacement = structuredClone(oversizedCase!.event) as EventEnvelope;
+      return {
+        ...replacement,
+        payload: {
+          ...replacement.payload,
+          browser: crossRealmBrowser
+        }
+      } as EventEnvelope;
+    });
+    expect(modified).not.toBeNull();
+    expect(Object.getPrototypeOf((modified!.payload as Record<string, unknown>)["browser"])).toBe(Object.prototype);
+    expect(Object.hasOwn(modified!.payload, "exception_evidence")).toBe(false);
+
+    const protectedEvent = protectBrowserEvent(modified!, []);
+    expect(protectedEvent).not.toBeNull();
+    expect((protectedEvent?.payload as Record<string, unknown>)["browser"]).toEqual({
+      name: "fixture",
+      version: "1"
+    });
+  });
 });

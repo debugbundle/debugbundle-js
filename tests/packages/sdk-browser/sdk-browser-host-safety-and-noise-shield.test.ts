@@ -306,7 +306,7 @@ describe("sdk-browser host safety, slim runtime, and client noise shield", () =>
         schema_version: "2026-03-01",
         event_type: "frontend_exception",
         sdk_name: "@debugbundle/sdk-browser",
-        sdk_version: "3.7.1",
+        sdk_version: "3.7.2",
         service: { name: "web", runtime: "browser", framework: null, environment: "production" },
         occurred_at: "2026-04-01T00:00:00.000Z",
         payload: {
@@ -336,7 +336,7 @@ describe("sdk-browser host safety, slim runtime, and client noise shield", () =>
       schema_version: "2026-03-01",
       event_type: "log_event",
       sdk_name: "@debugbundle/sdk-browser",
-      sdk_version: "3.7.1",
+      sdk_version: "3.7.2",
       service: { name: "web", runtime: "browser", framework: null, environment: "production" },
       occurred_at: "2026-04-01T00:00:00.000Z",
       payload: { level: "error", message: "log", attributes: {} }
@@ -807,7 +807,7 @@ describe("sdk-browser host safety, slim runtime, and client noise shield", () =>
       schema_version: "2026-03-01",
       event_id: validUuid,
       sdk_name: "@debugbundle/sdk-browser",
-      sdk_version: "3.7.1",
+      sdk_version: "3.7.2",
       service: { name: "web", runtime: "browser", framework: null, environment: "production" },
       occurred_at: "2026-04-01T00:00:00.000Z"
     };

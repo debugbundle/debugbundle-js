@@ -32,7 +32,7 @@ export function applyBrowserBeforeSend(
     }
 
     const parsed = parseHookReplacement(result);
-    return parsed.success ? parsed.data : event;
+    return parsed.success ? cloneEvent(parsed.data) : event;
   } catch {
     return event;
   }

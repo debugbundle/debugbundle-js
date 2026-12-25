@@ -7,6 +7,12 @@ is required for the migrated SDK dependency graph.
 
 ## [Unreleased]
 
+## [3.7.2] - 2026-12-25
+
+### Fixed
+
+- Deep-clone validated `beforeSend` replacement events into the local realm in `@debugbundle/sdk-browser` (`applyBrowserBeforeSend`) so nested cross-realm plain objects (e.g. `payload.browser` created inside iframes or `node:vm` contexts) preserve local prototypes through `@debugbundle/redaction`'s `sanitizeTelemetry`.
+
 ## [3.7.1] - 2026-12-25
 
 ### Fixed
