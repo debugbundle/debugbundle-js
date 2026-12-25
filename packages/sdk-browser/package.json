@@ -1,8 +1,9 @@
 {
   "name": "@debugbundle/sdk-browser",
-  "version": "3.6.0",
+  "version": "3.7.0",
   "private": false,
   "type": "module",
+  "sideEffects": false,
   "license": "Apache-2.0",
   "description": "Browser SDK for DebugBundle",
   "repository": {
@@ -18,13 +19,14 @@
     "access": "public"
   },
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./analytics": "./src/analytics.ts"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json"
   },
   "dependencies": {
-    "@debugbundle/shared-types": "3.13.0",
-    "@debugbundle/redaction": "2.9.0"
+    "@debugbundle/shared-types": "3.17.0",
+    "@debugbundle/redaction": "2.10.0"
   }
 }

@@ -1,9 +1,21 @@
 import { sanitizeTelemetry } from "@debugbundle/redaction";
-import { ResourceObservationSchema, SanitizedEvidenceUrlSchema, type DiagnosticCaptureBudget, type DiagnosticContextPayload,
-  type EventEnvelope, type EvidenceReference, type ResourceObservation, type ResourceObservations } from "@debugbundle/shared-types";
+import type {
+  DiagnosticContextPayload,
+  EventEnvelope,
+  EvidenceReference,
+  ResourceObservation,
+  ResourceObservations
+} from "@debugbundle/shared-types";
+import {
+  DiagnosticCaptureBudget,
+  ResourceObservationSchema,
+  SanitizedEvidenceUrlSchema
+} from "./shared-lite.js";
 
+const TEXT_ENCODER = new TextEncoder();
 const WINDOW = 30_000, MAX_BYTES = 32 * 1024;
 interface RetainedObservation { observation: ResourceObservation; matchAt: number; seenAt: number; identitySafe: boolean; bytes: number; sequence: number }
+interface RawTimingEntry { rawUrl: string; status: number | null; duration: number | null; transfer: number | null; matchAt: number; seenAt: number; redirected: boolean; sequence: number }
 export interface PassiveFailure { event_id: string; occurred_at: string; reference: EvidenceReference;
   service: EventEnvelope["service"]; correlation: EventEnvelope["correlation"]; source_url: string; identitySafe: boolean }
 const identities = new WeakMap<object, boolean>();
@@ -44,6 +56,7 @@ function platformField(value: unknown, type: "PerformanceResourceTiming" | "Secu
  * performance-buffer scan, buffer resize/clear, network request or DOM retention. */
 export class PassiveResourceCollector {
   private observations: RetainedObservation[] = [];
+  private rawTimings: RawTimingEntry[] = [];
   private pending = new Map<string, { source: PassiveFailure; after: number }>();
   private sequence = 0;
   private observer: PerformanceObserver | null = null;
@@ -51,9 +64,10 @@ export class PassiveResourceCollector {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private active = false;
   private timingSupported = false;
-  public constructor(private readonly budget: DiagnosticCaptureBudget,
+  public constructor(private readonly budget: Pick<DiagnosticCaptureBudget, "retainMetadata" | "releaseMetadata">,
     private readonly emit: (source: PassiveFailure, payload: DiagnosticContextPayload) => void,
-    private readonly now: () => number = Date.now) {}
+    private readonly now: () => number = Date.now,
+    private readonly onInlineCspBreadcrumb?: (data: Record<string, unknown>) => void) {}
 
   public enable(enabled: boolean): void {
     if (enabled === this.active) return;
@@ -79,20 +93,63 @@ export class PassiveResourceCollector {
   }
   private captureTiming(entry: unknown): void {
     const read = (field: string): unknown => platformField(entry, "PerformanceResourceTiming", field);
-    const identity = safeResourceUrl(read("name")); if (identity === null) return;
+    const rawName = read("name");
+    if (typeof rawName !== "string" || rawName.length === 0 || rawName.length > 8192) return;
     const status = number(read("responseStatus"), 599), start = number(read("startTime"));
     const duration = number(read("duration")), transfer = number(read("transferSize"));
     const origin = number(globalThis.performance?.timeOrigin);
     const at = start !== null && origin !== null ? origin + start : this.now();
-    this.record({ kind: "timing", observed_at: new Date(this.now()).toISOString(), source_url: identity.url,
-      availability: status !== null && status >= 100 ? "observed" : "withheld", response_status: status !== null && status >= 100 ? status : null,
-      duration_ms: duration, transfer_size_bytes: transfer === null ? null : Math.floor(transfer) }, at,
-      identity.identitySafe && !(number(read("redirectEnd")) ?? 0));
+    const redirected = Boolean(number(read("redirectEnd")) ?? 0);
+    // Keep a lazy raw ring buffer on healthy pages (zero sanitizeTelemetry/JSON overhead).
+    // Materialize immediately only when a pending resource failure is actively watching.
+    if (this.pending.size === 0) {
+      const seenAt = this.now();
+      this.rawTimings.push({ rawUrl: rawName, status, duration, transfer, matchAt: at, seenAt, redirected, sequence: ++this.sequence });
+      while (this.rawTimings.length > 20) this.rawTimings.shift();
+      return;
+    }
+    this.materializeRawTiming({ rawUrl: rawName, status, duration, transfer, matchAt: at, seenAt: this.now(), redirected, sequence: ++this.sequence });
+  }
+  private materializeRawTiming(raw: RawTimingEntry): void {
+    const identity = safeResourceUrl(raw.rawUrl);
+    if (identity === null) return;
+    this.record({
+      kind: "timing",
+      observed_at: new Date(raw.seenAt).toISOString(),
+      source_url: identity.url,
+      availability: raw.status !== null && raw.status >= 100 ? "observed" : "withheld",
+      response_status: raw.status !== null && raw.status >= 100 ? raw.status : null,
+      duration_ms: raw.duration,
+      transfer_size_bytes: raw.transfer === null ? null : Math.floor(raw.transfer)
+    }, raw.matchAt, identity.identitySafe && !raw.redirected);
+  }
+  private flushRawTimings(): void {
+    if (this.rawTimings.length === 0) return;
+    const now = this.now();
+    const batch = this.rawTimings.splice(0, this.rawTimings.length);
+    for (const raw of batch) {
+      if (now >= raw.seenAt && now < raw.seenAt + WINDOW) {
+        this.materializeRawTiming(raw);
+      }
+    }
   }
   private captureCsp(event: unknown): void {
     const read = (field: string): unknown => platformField(event, "SecurityPolicyViolationEvent", field);
     const blocked = read("blockedURI");
-    // Platform markers such as inline/eval are not relative resource locations.
+    // Capture inline/eval CSP violations as local breadcrumbs for quick root-cause hints.
+    if (blocked === "inline" || blocked === "eval" || blocked === "wasm-eval" || blocked === "data") {
+      const directive = read("effectiveDirective");
+      const disposition = read("disposition");
+      this.onInlineCspBreadcrumb?.({
+        level: "warning",
+        message: `CSP violation (${blocked})`,
+        source: "csp_violation",
+        blocked_uri: blocked,
+        ...(typeof directive === "string" ? { effective_directive: directive } : {}),
+        ...(typeof disposition === "string" ? { disposition } : {})
+      });
+      return;
+    }
     if (typeof blocked !== "string" || !/^https?:\/\//i.test(blocked)) return;
     const identity = safeResourceUrl(blocked); if (identity === null) return;
     const status = number(read("statusCode"), 599);
@@ -106,13 +163,14 @@ export class PassiveResourceCollector {
     const protectedObservation = sanitizeTelemetry(observation);
     const parsed = protectedObservation.ok ? ResourceObservationSchema.safeParse(protectedObservation.value) : null; if (!parsed?.success) return;
     this.prune();
-    const bytes = new TextEncoder().encode(JSON.stringify(parsed.data)).byteLength + 96;
+    const bytes = TEXT_ENCODER.encode(JSON.stringify(parsed.data)).byteLength + 96;
     if (bytes > MAX_BYTES) return;
     this.observations.push({ observation: parsed.data, matchAt, identitySafe, seenAt: this.now(), bytes, sequence: ++this.sequence });
     while (this.observations.length > 20 || this.observations.reduce((sum, value) => sum + value.bytes, 0) > MAX_BYTES) this.observations.shift();
     this.schedule(true);
   }
   public snapshot(sourceUrl: string, at: number, identitySafe = true, sourceId?: string): ResourceObservations {
+    this.flushRawTimings();
     this.prune();
     const candidates = this.observations.filter(item => item.observation.source_url === sourceUrl && Math.abs(item.matchAt - at) <= WINDOW);
     const timings = candidates.filter(item => item.observation.kind === "timing");
@@ -126,13 +184,16 @@ export class PassiveResourceCollector {
   }
   public watch(source: PassiveFailure): void {
     if (!this.active || this.pending.has(source.event_id)) return;
+    this.flushRawTimings();
     this.prune();
-    const bytes = new TextEncoder().encode(JSON.stringify({ source, after: this.sequence })).byteLength;
+    const bytes = TEXT_ENCODER.encode(JSON.stringify({ source, after: this.sequence })).byteLength;
     if (this.pending.size >= 50 || !this.budget.retainMetadata(source.event_id, bytes)) return;
     this.pending.set(source.event_id, { source, after: this.sequence }); this.schedule(false);
   }
   private prune(): void {
-    const now = this.now(); this.observations = this.observations.filter(item => now >= item.seenAt && now < item.seenAt + WINDOW);
+    const now = this.now();
+    this.observations = this.observations.filter(item => now >= item.seenAt && now < item.seenAt + WINDOW);
+    this.rawTimings = this.rawTimings.filter(item => now >= item.seenAt && now < item.seenAt + WINDOW);
     for (const [id, { source }] of this.pending) if (now < Date.parse(source.occurred_at) || now >= Date.parse(source.occurred_at) + WINDOW) {
       this.pending.delete(id); this.budget.releaseMetadata(id);
     }
@@ -160,6 +221,6 @@ export class PassiveResourceCollector {
     try { if (this.listener !== null) globalThis.removeEventListener?.("securitypolicyviolation", this.listener); } catch { /* Host teardown cannot escape. */ }
     this.listener = null; if (this.timer !== null) clearTimeout(this.timer); this.timer = null;
     for (const id of this.pending.keys()) this.budget.releaseMetadata(id);
-    this.pending.clear(); this.observations = []; this.sequence = 0;
+    this.pending.clear(); this.observations = []; this.rawTimings = []; this.sequence = 0;
   }
 }

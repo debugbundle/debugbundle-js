@@ -262,6 +262,7 @@ export interface DebugBundleNodeInitConfig {
   resolveModule?: ModuleResolver;
   captureConsole?: boolean;
   autoDetectLoggers?: boolean;
+  compressBatches?: boolean;
 }
 
 export interface ActiveConfig {
@@ -290,6 +291,7 @@ export interface ActiveConfig {
   transport: DebugBundleTransport;
   beforeSend?: NodeBeforeSendHook;
   autoDetectLoggers: boolean;
+  compressBatches?: boolean;
   resolveModule?: ModuleResolver;
   onDiagnostic?: (diagnostic: DebugBundleDiagnostic) => void;
 }
@@ -320,6 +322,7 @@ export interface ProbeBufferItem {
 }
 
 export interface LoggerCaptureApi {
+  shouldCaptureLog?(level: LogLevel): boolean;
   captureLog(message: string, level: LogLevel, context?: CaptureLogContext): void;
   captureLoggedException?(error: Error, level: LogLevel, context?: CaptureLogContext): void;
 }

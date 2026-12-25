@@ -100,6 +100,9 @@ export function attachNativeLogger(logger: Logger, captureApi: LoggerCaptureApi)
       }
       const normalizedLevel = level(severity);
       if (normalizedLevel !== null) {
+        if (captureApi.shouldCaptureLog !== undefined && !captureApi.shouldCaptureLog(normalizedLevel)) {
+          return result;
+        }
         const error = callError ?? nativeLoggedError(args[0]);
         if ((normalizedLevel === "error" || normalizedLevel === "critical") && error !== undefined && captureApi.captureLoggedException !== undefined) {
           captureApi.captureLoggedException(error, normalizedLevel, { ...sanitizeUnknown(fields) as CaptureLogContext, logger: kind,

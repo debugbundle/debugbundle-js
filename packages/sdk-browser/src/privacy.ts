@@ -1,4 +1,5 @@
 import { sanitizeTelemetry, sanitizeBrowserStackUrls } from "@debugbundle/redaction";
+import type { EventEnvelope } from "@debugbundle/shared-types";
 import {
   DiagnosticContextPayloadSchema,
   EventEnvelopeSchema,
@@ -7,10 +8,10 @@ import {
   ExecutionContextSchema,
   ResourceObservationsSchema,
   fitEventToIngestionWire,
-  withoutOptionalExceptionEvidence,
-  type EventEnvelope
-} from "@debugbundle/shared-types";
+  withoutOptionalExceptionEvidence
+} from "./shared-lite.js";
 
+const TEXT_ENCODER = new TextEncoder();
 const MAX_PROTECTED_BYTES = 256 * 1024;
 const ALLOWED_HTML_RESOURCE_TAGS = new Set([
   "script",
@@ -37,7 +38,8 @@ const ALLOWED_BROWSER_EVENT_KEYS = new Set([
   "column_number",
   "target",
   "page",
-  "opaque"
+  "opaque",
+  "failure_hint"
 ]);
 const ALLOWED_TARGET_KEYS = new Set(["tag_name", "source_url", "attributes"]);
 const ALLOWED_TARGET_ATTR_STRING_KEYS = ["rel", "as", "type", "media", "cross_origin"] as const;
@@ -240,6 +242,14 @@ function sanitizeBrowserEventBlock(raw: unknown, options: KeyOptions): Record<st
       ready_state: readyState,
       visibility_state: visibilityState
     };
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, "failure_hint") && raw["failure_hint"] !== undefined) {
+    if (typeof raw["failure_hint"] !== "string" || raw["failure_hint"].length === 0 || raw["failure_hint"].length > 64) {
+      return null;
+    }
+    const scrubbedHint = scrubString(raw["failure_hint"], options);
+    if (scrubbedHint === null) return null;
+    out["failure_hint"] = scrubbedHint;
   }
 
   return out;
@@ -532,9 +542,22 @@ export function protectBrowserEvent(
         }
       }
     }
-    if (event.event_type === "error_suppressed" && rawPayload["reason"] === "queue_pressure") {
-      preservedPayloadFields["reason"] = "queue_pressure";
-      delete rawPayload["reason"];
+    if (event.event_type === "error_suppressed") {
+      if (rawPayload["reason"] === "queue_pressure" || rawPayload["reason"] === "client_noise_shield") {
+        preservedPayloadFields["reason"] = rawPayload["reason"];
+        delete rawPayload["reason"];
+      }
+      if (typeof rawPayload["shield_key"] === "string") {
+        preservedPayloadFields["shield_key"] = rawPayload["shield_key"];
+        delete rawPayload["shield_key"];
+      }
+      if (typeof rawPayload["sample_title"] === "string") {
+        const scrubbedTitle = scrubString(rawPayload["sample_title"], options);
+        if (scrubbedTitle !== null) {
+          preservedPayloadFields["sample_title"] = scrubbedTitle.slice(0, 160);
+        }
+        delete rawPayload["sample_title"];
+      }
     }
   }
 
@@ -593,7 +616,7 @@ export function protectBrowserEvent(
     service: result.value["service"],
     ...(event.context === undefined ? {} : { context: protectedContext })
   };
-  if (new TextEncoder().encode(JSON.stringify(assembled)).length > MAX_PROTECTED_BYTES) {
+  if (TEXT_ENCODER.encode(JSON.stringify(assembled)).length > MAX_PROTECTED_BYTES) {
     return fallback();
   }
 

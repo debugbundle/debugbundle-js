@@ -1,4 +1,5 @@
-import { EventEnvelopeSchema, EvidenceReferenceSchema, withoutOptionalExceptionEvidence, type EventEnvelope } from "@debugbundle/shared-types";
+import type { EventEnvelope } from "@debugbundle/shared-types";
+import { EventEnvelopeSchema, EvidenceReferenceSchema, withoutOptionalExceptionEvidence } from "./shared-lite.js";
 
 export type BrowserBeforeSendHook = (event: EventEnvelope) => EventEnvelope | null;
 

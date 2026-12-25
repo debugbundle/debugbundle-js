@@ -7,6 +7,25 @@ is required for the migrated SDK dependency graph.
 
 ## [Unreleased]
 
+## [3.7.0] - 2026-12-25
+
+### Added
+
+- Add negotiated `client_noise_shield` filtering and 1-per-session `error_suppressed` rollup reporting in `@debugbundle/sdk-browser`, plus 5-minute `sessionStorage` + `If-None-Match` ETag caching for `/v1/sdk/config`.
+- Add `failure_hint: "stale_deploy_chunk"` on chunk load failures, `online: navigator.onLine` on browser network errors, inline/eval CSP breadcrumbs, local rage-click breadcrumbs, and an opt-in `@debugbundle/sdk-browser/analytics` subpath export.
+- Add V8 `heap_used_limit_ratio` sampling on exception capture and optional `compressBatches: true` gzip transport in `@debugbundle/sdk-node`.
+- Adopt `@debugbundle/shared-types@3.17.0` and `@debugbundle/redaction@2.10.0` across both SDK packages.
+
+### Changed
+
+- Eliminate runtime `zod` from `@debugbundle/sdk-browser` via a zero-dependency structural validator (`shared-lite.ts`) and mark `@debugbundle/sdk-browser` `"sideEffects": false` for dramatic browser bundle size reduction.
+- Defer `PassiveResourceCollector` sanitization/validation into a lightweight raw ring buffer, avoid `Error` stack allocation on routine 200 OK `fetch`, eliminate double `protectBrowserEvent` / `protectNodeEvent` passes, and check `shouldCaptureLog` before redaction in Node logger hooks.
+
+### Fixed
+
+- Patch `XMLHttpRequest.prototype` in place (preserving `instanceof`, static constants, and arity), stream-cap cloned `fetch` error bodies asynchronously with a 5 ms budget, leave `fetch(new Request(...))` untouched when no trace header is needed, wrap DOM/history/console listeners in `try/catch` with `{ passive: true }`, and include resource URL/tag in `buildBrowserSuppressionKey`.
+- Chain `SIGINT`/`SIGTERM`/`uncaughtException` safely in `@debugbundle/sdk-node`, `.unref()` periodic timers, cap `loggerRestorers` with `WeakRef` to prevent `pino-http` leaks, invoke Fastify `onResponse` `done()`, and drop Express `res.end` mutation.
+
 ## [3.6.0] - 2026-12-22
 
 ### Added

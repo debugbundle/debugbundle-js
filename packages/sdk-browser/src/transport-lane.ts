@@ -1,5 +1,5 @@
 import type { DebugBundleBrowserTransportEvent } from "./types.js";
-import { EVENT_INGESTION_MAX_BODY_BYTES, EVENT_ENVELOPE_MAX_WIRE_BYTES } from "@debugbundle/shared-types";
+import { EVENT_INGESTION_MAX_BODY_BYTES, EVENT_ENVELOPE_MAX_WIRE_BYTES } from "./shared-lite.js";
 
 export type BrowserTransportLaneName = "debug" | "analytics";
 

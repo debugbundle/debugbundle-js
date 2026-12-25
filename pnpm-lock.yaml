@@ -9,11 +9,11 @@ importers:
   .:
     devDependencies:
       '@debugbundle/redaction':
-        specifier: 2.9.0
-        version: 2.9.0
+        specifier: 2.10.0
+        version: 2.10.0
       '@debugbundle/shared-types':
-        specifier: 3.13.0
-        version: 3.13.0
+        specifier: 3.17.0
+        version: 3.17.0
       '@types/bunyan':
         specifier: ^1.8.11
         version: 1.8.11
@@ -54,20 +54,20 @@ importers:
   packages/sdk-browser:
     dependencies:
       '@debugbundle/redaction':
-        specifier: 2.9.0
-        version: 2.9.0
+        specifier: 2.10.0
+        version: 2.10.0
       '@debugbundle/shared-types':
-        specifier: 3.13.0
-        version: 3.13.0
+        specifier: 3.17.0
+        version: 3.17.0
 
   packages/sdk-node:
     dependencies:
       '@debugbundle/redaction':
-        specifier: 2.9.0
-        version: 2.9.0
+        specifier: 2.10.0
+        version: 2.10.0
       '@debugbundle/shared-types':
-        specifier: 3.13.0
-        version: 3.13.0
+        specifier: 3.17.0
+        version: 3.17.0
       zod:
         specifier: ^4.6.7
         version: 4.6.7
@@ -106,11 +106,11 @@ packages:
   '@dabh/diagnostics@2.0.9':
     resolution: {integrity: sha512-R6siwR65Hm+3yfgP7o8DKhNvputQAwfoz9zTc3kyDudnomj2/BcLmD+uGQQPICjuFUp8ounPBU+jmKsocwVVAg==}
 
-  '@debugbundle/redaction@2.9.0':
-    resolution: {integrity: sha512-Ojhf8S2Qg/HX4rsqjsaHKZWCYAy0GoV/+MBDHNoXT0Mo5ieDyhItBqPLg4CxIumGRofV48WnXxnkn87pbh+gCw==}
+  '@debugbundle/redaction@2.10.0':
+    resolution: {integrity: sha512-V5C5qv4QUaa4X4I5lrlRfz0AeUQ9lrn2XaLR2xSi3D38b1mrM757+7x0eT5AXJ7blYR+Nm9zsflyQ0xvQcT4zw==}
 
-  '@debugbundle/shared-types@3.13.0':
-    resolution: {integrity: sha512-aKlFQ/g7eS2DQqAtfo4wdz16YRzz+qdVcSB3oBZ/lDm5ydAos+b2CuXRcHOqqi6ZfNo+xeI2JcwNWcpeircTzQ==}
+  '@debugbundle/shared-types@3.17.0':
+    resolution: {integrity: sha512-rE4hnFMdJoImL+V6VnpMa5IcuKhUM0h3oI3fF1vW7Ag3wAqrp4hCvKP+PKd+5KkFMiHBUf6ABEze3Kc9ENswfA==}
 
   '@emnapi/core@1.9.2':
     resolution: {integrity: sha512-UC+ZhH3XtczQYfOlu3lNEkdW/p4dsJ1r/bP7H8+rhao3TTTMO1ATq/4DdIi23XuGoFY+Cz0JmCbdVl0hz9jZcA==}
@@ -1230,9 +1230,9 @@ snapshots:
       enabled: 2.0.0
       kuler: 2.0.0
 
-  '@debugbundle/redaction@2.9.0': {}
+  '@debugbundle/redaction@2.10.0': {}
 
-  '@debugbundle/shared-types@3.13.0':
+  '@debugbundle/shared-types@3.17.0':
     dependencies:
       zod: 4.6.7
 

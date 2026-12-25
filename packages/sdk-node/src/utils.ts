@@ -2,9 +2,16 @@ import { readBoundedNodeJson } from "./response-json.js";
 import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { isAbsolute, join, normalize, resolve } from "node:path";
+import { getHeapStatistics } from "node:v8";
+import { gzip } from "node:zlib";
+import { promisify } from "node:util";
 
 import { sanitizeTelemetry, type JsonObject, type JsonValue } from "@debugbundle/redaction";
 import type { DebugBundleTransport, DebugBundleTransportRequest, DebugBundleTransportResponse, RuntimeDetectionResult } from "./types.js";
+
+const gzipAsync = promisify(gzip);
+const MAX_REQUEST_TIMEOUT_MS = 30_000;
+const GZIP_MIN_PAYLOAD_BYTES = 1_024;
 
 const MAX_SANITIZE_DEPTH = 8;
 const MAX_SANITIZE_STRING_LENGTH = 2_048;
@@ -39,6 +46,7 @@ export interface ProcessRuntimeFacts {
     external: number | null;
     peak: number | null;
   } | null;
+  framework_extras?: Record<string, unknown> | null;
 }
 
 export function detectRuntimeContext(): RuntimeDetectionResult {
@@ -107,6 +115,23 @@ export function detectProcessRuntimeFacts(): ProcessRuntimeFacts {
     memory = null;
   }
 
+  let frameworkExtras: Record<string, unknown> | null = null;
+  try {
+    const heapStats = getHeapStatistics();
+    if (
+      typeof heapStats.heap_size_limit === "number" &&
+      heapStats.heap_size_limit > 0 &&
+      typeof heapStats.used_heap_size === "number"
+    ) {
+      frameworkExtras = {
+        heap_size_limit_bytes: heapStats.heap_size_limit,
+        heap_used_limit_ratio: Number((heapStats.used_heap_size / heapStats.heap_size_limit).toFixed(4))
+      };
+    }
+  } catch {
+    frameworkExtras = null;
+  }
+
   return {
     version: process.version,
     platform: readRuntimeString(() => process.platform),
@@ -115,7 +140,8 @@ export function detectProcessRuntimeFacts(): ProcessRuntimeFacts {
     cwd: readRuntimeString(() => process.cwd()),
     uptime_sec: readRuntimeNumber(() => Number(process.uptime().toFixed(3))),
     hostname: readRuntimeString(() => hostname()),
-    memory
+    memory,
+    ...(frameworkExtras === null ? {} : { framework_extras: frameworkExtras })
   };
 }
 
@@ -380,20 +406,38 @@ export async function fetchWithTimeout(
   }
 }
 
-export function createFetchTransport(fetchImpl: typeof fetch, projectToken: string): DebugBundleTransport {
+export function createFetchTransport(
+  fetchImpl: typeof fetch,
+  projectToken: string,
+  options?: { compressBatches?: boolean }
+): DebugBundleTransport {
   const transport = async (request: DebugBundleTransportRequest): Promise<DebugBundleTransportResponse> => {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), request.timeout_ms);
+    const boundedTimeoutMs = Math.min(MAX_REQUEST_TIMEOUT_MS, Math.max(1, Number.isFinite(request.timeout_ms) ? request.timeout_ms : 5_000));
+    const timeout = setTimeout(() => controller.abort(), boundedTimeoutMs);
+    timeout.unref?.();
 
     try {
+      const serialized = JSON.stringify({ events: request.events });
+      const headers: Record<string, string> = {
+        ...request.headers,
+        Authorization: `Bearer ${projectToken}`,
+        "Content-Type": "application/json"
+      };
+      let bodyPayload: string | Uint8Array = serialized;
+      if (options?.compressBatches === true && Buffer.byteLength(serialized, "utf8") >= GZIP_MIN_PAYLOAD_BYTES) {
+        try {
+          bodyPayload = await gzipAsync(Buffer.from(serialized, "utf8"));
+          headers["Content-Encoding"] = "gzip";
+        } catch {
+          bodyPayload = serialized;
+        }
+      }
+
       const response = await fetchImpl(request.endpoint, {
         method: "POST",
-        headers: {
-          ...request.headers,
-          Authorization: `Bearer ${projectToken}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({ events: request.events }),
+        headers,
+        body: bodyPayload as BodyInit,
         signal: controller.signal
       });
 

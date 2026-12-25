@@ -1,5 +1,6 @@
 import { sanitizeTelemetry, sanitizeBrowserStackUrls } from "@debugbundle/redaction";
-import { ExceptionEvidenceV1Schema, parseNormalizedStackFrames, truncateUtf8, withinUtf8Budget, type ExceptionEvidenceV1 } from "@debugbundle/shared-types";
+import type { ExceptionEvidenceV1 } from "@debugbundle/shared-types";
+import { ExceptionEvidenceV1Schema, parseNormalizedStackFrames, truncateUtf8, withinUtf8Budget } from "./shared-lite.js";
 
 interface LegacyError { name: string; message: string; stack: string }
 type Node = ExceptionEvidenceV1["nodes"][number];

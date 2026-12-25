@@ -25,6 +25,7 @@ export interface DefaultNodeTransportOptions {
   fetchImpl: typeof fetch;
   localEventsDir?: string;
   serviceName: string;
+  compressBatches?: boolean;
 }
 
 export interface DefaultNodeTransportSelection {
@@ -142,7 +143,11 @@ export function resolveDefaultNodeTransport(options: DefaultNodeTransportOptions
   }
 
   return {
-    transport: createFetchTransport(options.fetchImpl, options.projectToken),
+    transport: createFetchTransport(
+      options.fetchImpl,
+      options.projectToken,
+      options.compressBatches === true ? { compressBatches: true } : undefined
+    ),
     shouldRefreshRemoteConfig: true,
   };
 }

@@ -1,5 +1,9 @@
 import { sanitizeTelemetry, type JsonValue } from "@debugbundle/redaction";
-import { ResolvedCapturePolicySchema } from "@debugbundle/shared-types";
+import { validateResolvedCapturePolicyPartial } from "./shared-lite.js";
+import {
+  parseClientNoiseShieldConfig,
+  type BrowserClientNoiseShieldConfig
+} from "./client-noise-shield.js";
 
 import { parseRemoteCaptureRulesPayload } from "./capture-rules.js";
 import { createInitialRemoteProbeState } from "./capture-helpers.js";
@@ -24,7 +28,41 @@ import type {
   BrowserRemoteProbeState
 } from "./types.js";
 
-const evidencePolicySchema = ResolvedCapturePolicySchema.partial();
+const CONFIG_CACHE_TTL_MS = 5 * 60 * 1_000;
+
+function readCachedConfig(cacheKey: string): { payload: unknown; etag: string | null; cachedAt: number } | null {
+  try {
+    const storage = (globalThis as { sessionStorage?: Storage }).sessionStorage;
+    if (!storage || typeof storage.getItem !== "function") return null;
+    const raw = storage.getItem(cacheKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof parsed["cachedAt"] !== "number" || !Number.isFinite(parsed["cachedAt"])) return null;
+    return {
+      payload: parsed["payload"],
+      etag: typeof parsed["etag"] === "string" ? parsed["etag"] : null,
+      cachedAt: parsed["cachedAt"]
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedConfig(cacheKey: string, payload: unknown, etag: string | null): void {
+  try {
+    const storage = (globalThis as { sessionStorage?: Storage }).sessionStorage;
+    if (!storage || typeof storage.setItem !== "function") return;
+    storage.setItem(cacheKey, JSON.stringify({ payload, etag, cachedAt: Date.now() }));
+  } catch {
+    /* Private browsing / quota restrictions must never break config refresh. */
+  }
+}
+
+function configCacheKey(config: ActiveConfig): string {
+  // Never store raw project token in sessionStorage; key by endpoint + service + env + analytics flag.
+  return `debugbundle:sdk_config:${config.endpoint}:${config.service}:${config.environment}:${config.requestsAnalyticsConfig ? "a1" : "a0"}`;
+}
+
 /** Legacy config parsing stays permissive. Capability proof additionally
  * requires valid declared policy fields and an HTTP success response. */
 function validEvidenceConfig(payload: unknown, status: number): boolean {
@@ -33,7 +71,7 @@ function validEvidenceConfig(payload: unknown, status: number): boolean {
   for (const field of ["probes_enabled", "remote_probes_enabled"])
     if (record[field] !== undefined && typeof record[field] !== "boolean") return false;
   if (record["active_probes"] !== undefined && !Array.isArray(record["active_probes"])) return false;
-  return record["capture_policy"] == null || evidencePolicySchema.safeParse(record["capture_policy"]).success;
+  return record["capture_policy"] == null || validateResolvedCapturePolicyPartial(record["capture_policy"]);
 }
 
 interface BrowserProbeControllerHost {
@@ -52,6 +90,7 @@ interface BrowserProbeControllerHost {
 export class BrowserProbeController {
   private buffers = new Map<string, BrowserProbeBufferItem[]>();
   private remoteState: BrowserRemoteProbeState = createInitialRemoteProbeState();
+  private clientNoiseShieldState: BrowserClientNoiseShieldConfig | null = null;
   private pendingTriggerToken: string | null = null;
   private activeTriggerDirective: BrowserRemoteProbeDirective | null = null;
   private configAbort: AbortController | null = null;
@@ -60,6 +99,10 @@ export class BrowserProbeController {
 
   public get state(): BrowserRemoteProbeState {
     return this.remoteState;
+  }
+
+  public get clientNoiseShield(): BrowserClientNoiseShieldConfig | null {
+    return this.clientNoiseShieldState;
   }
 
   public initialize(): Promise<void> {
@@ -71,6 +114,7 @@ export class BrowserProbeController {
     this.configAbort?.abort(); this.configAbort = null;
     this.buffers = new Map<string, BrowserProbeBufferItem[]>();
     this.remoteState = createInitialRemoteProbeState();
+    this.clientNoiseShieldState = null;
     this.pendingTriggerToken = null;
     this.activeTriggerDirective = null;
   }
@@ -114,6 +158,10 @@ export class BrowserProbeController {
     if (directives !== null) {
       this.remoteState = { ...this.remoteState, directives };
     }
+    const piggybackedShield = parseClientNoiseShieldConfig(payload);
+    if (piggybackedShield !== null) {
+      this.clientNoiseShieldState = piggybackedShield;
+    }
     this.pruneExpiredDirectives(Date.now());
   }
 
@@ -139,9 +187,39 @@ export class BrowserProbeController {
     this.buffers.set(label, buffer);
   }
 
+  private applyRemotePayload(config: ActiveConfig, payload: unknown, status: number): Promise<void> {
+    const analyticsConfig = parseRemoteAnalyticsConfigPayload(payload);
+    if (analyticsConfig !== null) {
+      this.host.applyRemoteAnalytics(analyticsConfig);
+    }
+    const parsedShield = parseClientNoiseShieldConfig(payload);
+    if (parsedShield !== null) {
+      this.clientNoiseShieldState = parsedShield;
+    }
+    const parsed = parseRemoteProbeConfigPayload(payload, Date.now());
+    const finish = (): void => {
+      if (this.host.getConfig() !== config) return;
+      this.host.observeEvidence?.(payload, validEvidenceConfig(payload, status));
+      config.captureRules = parseRemoteCaptureRulesPayload(payload);
+    };
+    if (parsed !== null) {
+      this.remoteState = parsed;
+      this.pruneExpiredDirectives(Date.now());
+      return this.activatePendingTriggerToken().then(finish);
+    }
+    finish();
+    return Promise.resolve();
+  }
+
   private async refreshRemoteConfig(): Promise<void> {
     const config = this.host.getConfig();
     if (config === null || config.fetchImpl === null || config.transportMode !== "direct" || config.projectToken === null) {
+      return;
+    }
+    const cacheKey = configCacheKey(config);
+    const cached = readCachedConfig(cacheKey);
+    if (cached !== null && Date.now() - cached.cachedAt < CONFIG_CACHE_TTL_MS && this.pendingTriggerToken === null) {
+      await this.applyRemotePayload(config, cached.payload, 200);
       return;
     }
     if (typeof AbortController !== "function") return;
@@ -154,10 +232,18 @@ export class BrowserProbeController {
         signal: controller.signal,
         headers: {
           authorization: `Bearer ${config.projectToken}`,
-          ...(config.requestsAnalyticsConfig ? { "x-debugbundle-analytics-config": "1" } : {})
+          ...(config.requestsAnalyticsConfig ? { "x-debugbundle-analytics-config": "1" } : {}),
+          ...(cached?.etag ? { "if-none-match": cached.etag } : {})
         }
       });
-      if (response.status === 304 || typeof response.json !== "function") {
+      if (response.status === 304) {
+        if (cached !== null) {
+          writeCachedConfig(cacheKey, cached.payload, cached.etag);
+          await this.applyRemotePayload(config, cached.payload, 200);
+        }
+        return;
+      }
+      if (typeof response.json !== "function") {
         return;
       }
 
@@ -167,19 +253,11 @@ export class BrowserProbeController {
       if (controller.signal.aborted) return;
       if (this.host.getConfig() !== config) return;
       if (payload === undefined) { this.host.observeEvidence?.(undefined); return; }
-      const analyticsConfig = parseRemoteAnalyticsConfigPayload(payload);
-      if (analyticsConfig !== null) {
-        this.host.applyRemoteAnalytics(analyticsConfig);
+      if (response.status >= 200 && response.status < 300) {
+        const etag = typeof response.headers?.get === "function" ? response.headers.get("etag") : null;
+        writeCachedConfig(cacheKey, payload, etag);
       }
-      const parsed = parseRemoteProbeConfigPayload(payload, Date.now());
-      if (parsed !== null) {
-        this.remoteState = parsed;
-        this.pruneExpiredDirectives(Date.now());
-        await this.activatePendingTriggerToken();
-      }
-      if (this.host.getConfig() !== config) return;
-      this.host.observeEvidence?.(payload, validEvidenceConfig(payload, response.status));
-      config.captureRules = parseRemoteCaptureRulesPayload(payload);
+      await this.applyRemotePayload(config, payload, response.status);
     } catch {
       return;
     } finally { clearTimeout(timeout); if (this.configAbort === controller) this.configAbort = null; }

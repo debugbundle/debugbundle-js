@@ -57,12 +57,20 @@ export function applyBrowserCaptureRules(input: {
 export function buildBrowserSuppressionKey(event: EventEnvelope): string | null {
   if (event.event_type === "frontend_exception") {
     const stackFrame = event.payload.stack.split("\n")[1]?.trim() ?? null;
+    const browserEvent = event.payload.browser_event;
+    const resourceTarget = browserEvent?.kind === "resource_error" ? browserEvent.target : null;
     return JSON.stringify({
       event_type: event.event_type,
       name: event.payload.name,
       message: event.payload.message,
       stack_frame: stackFrame,
-      route: event.payload.route
+      route: event.payload.route,
+      ...(resourceTarget === null || resourceTarget === undefined
+        ? {}
+        : {
+            resource_tag: resourceTarget.tag_name ?? null,
+            resource_url: resourceTarget.source_url ?? null
+          })
     });
   }
   if (event.event_type === "log_event") {

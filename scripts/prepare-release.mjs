@@ -46,6 +46,10 @@ const packageDefinitions = [
       ".": {
         types: "./dist/index.d.ts",
         import: "./dist/index.js"
+      },
+      "./analytics": {
+        types: "./dist/analytics-flows.d.ts",
+        import: "./dist/analytics-flows.js"
       }
     }
   }
@@ -106,6 +110,9 @@ for (const definition of packageDefinitions) {
     version: sourcePackageJson.version,
     private: false,
     type: "module",
+    ...(sourcePackageJson.sideEffects !== undefined
+      ? { sideEffects: sourcePackageJson.sideEffects }
+      : {}),
     license: sourcePackageJson.license,
     description: sourcePackageJson.description,
     repository: sourcePackageJson.repository,

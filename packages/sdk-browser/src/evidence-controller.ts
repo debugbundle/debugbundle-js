@@ -1,8 +1,17 @@
-import { DiagnosticCaptureBudget, DiagnosticContextPayloadSchema, EvidenceDeliveryState, EvidenceReferenceSchema, EvidenceReferenceIdSchema, stripUnsupportedEvidence,
-  type DiagnosticContextPayload, type EventEnvelope, type EvidenceReference } from "@debugbundle/shared-types";
+import type { DiagnosticContextPayload, EventEnvelope, EvidenceReference } from "@debugbundle/shared-types";
+import {
+  DiagnosticCaptureBudget,
+  DiagnosticContextPayloadSchema,
+  EvidenceDeliveryState,
+  EvidenceReferenceSchema,
+  EvidenceReferenceIdSchema,
+  stripUnsupportedEvidence
+} from "./shared-lite.js";
 import { protectBrowserEvent } from "./privacy.js";
 import { PassiveResourceCollector, resourceIdentitySafe, safeResourceUrl, type PassiveFailure } from "./passive-resources.js";
 import type { ActiveConfig, BrowserRemoteProbeState, CaptureBrowserExceptionContext, CaptureBrowserRecoveryInput } from "./types.js";
+
+const TEXT_ENCODER = new TextEncoder();
 
 export function browserEvidenceEndpoint(endpoint: string): string {
   const hashAt = endpoint.indexOf("#"), clean = hashAt < 0 ? endpoint : endpoint.slice(0, hashAt);
@@ -29,6 +38,7 @@ export class BrowserEvidenceController {
   private policy: BrowserRemoteProbeState | null = null;
   private late: ((source: PassiveFailure, payload: DiagnosticContextPayload) => EventEnvelope | null) | null = null;
   private enqueue: ((event: EventEnvelope) => void) | null = null;
+  private onInlineCspBreadcrumb: ((data: Record<string, unknown>) => void) | null = null;
   private readonly resources = new PassiveResourceCollector(this.budget, (source, payload) => {
     const config = this.config, policy = this.policy;
     if (config === null || policy === null || !this.allowedResources(config, policy)) return;
@@ -36,16 +46,20 @@ export class BrowserEvidenceController {
       const raw = this.late?.(source, payload), event = raw ? protectBrowserEvent(raw, config.redactFields, config.redactExactFields) : null;
       if (event?.event_type === "diagnostic_context" && this.budget.reserve(event.event_id, event.payload, this.bytes(event), Date.now())) this.enqueue?.(event);
     } catch { /* Optional passive context cannot escape a platform callback. */ }
-  });
+  }, Date.now, (data) => { this.onInlineCspBreadcrumb?.(data); });
   private pageId: string | null = null;
   public configure(config: unknown): void {
     this.reset(); this.proof = new EvidenceDeliveryState(own(config, "evidenceCapabilities"));
   }
-  public setLateCapture(create: (source: PassiveFailure, payload: DiagnosticContextPayload) => EventEnvelope | null, enqueue: (event: EventEnvelope) => void): void {
-    this.late = create; this.enqueue = enqueue;
+  public setLateCapture(
+    create: (source: PassiveFailure, payload: DiagnosticContextPayload) => EventEnvelope | null,
+    enqueue: (event: EventEnvelope) => void,
+    onInlineCspBreadcrumb?: (data: Record<string, unknown>) => void
+  ): void {
+    this.late = create; this.enqueue = enqueue; this.onInlineCspBreadcrumb = onInlineCspBreadcrumb ?? null;
   }
   public reset(): void { this.resources.reset(); this.proof = new EvidenceDeliveryState(); this.budget.clear(); this.pageId = null;
-    this.config = null; this.policy = null; this.late = null; this.enqueue = null; }
+    this.config = null; this.policy = null; this.late = null; this.enqueue = null; this.onInlineCspBreadcrumb = null; }
   public update(config: ActiveConfig | null, policy: BrowserRemoteProbeState): void {
     this.config = config; this.policy = policy; this.resources.enable(config !== null && this.allowedResources(config, policy));
   }
@@ -127,5 +141,5 @@ export class BrowserEvidenceController {
     }
     return event;
   }
-  private bytes(event: EventEnvelope): number { return new TextEncoder().encode(JSON.stringify(event)).byteLength; }
+  private bytes(event: EventEnvelope): number { return TEXT_ENCODER.encode(JSON.stringify(event)).byteLength; }
 }

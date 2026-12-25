@@ -1,4 +1,6 @@
-import { createEventEnvelope, type EventEnvelope, type EvidenceDeliveryState } from "@debugbundle/shared-types";
+import type { EventEnvelope } from "@debugbundle/shared-types";
+import { createEventEnvelope, type EvidenceDeliveryState } from "./shared-lite.js";
+import { detectBrowserFailureHint } from "./client-noise-shield.js";
 import { normalizeError } from "./runtime.js";
 import { snapshotBrowserEvidence } from "./exception-evidence.js";
 import { SDK_NAME, SDK_VERSION, SDK_SCHEMA_VERSION, type ActiveConfig, type BrowserBreadcrumb, type BrowserCorrelationFields, type BrowserDeviceInfo, type BrowserProbeBufferItem, type CaptureBrowserExceptionContext } from "./types.js";
@@ -61,8 +63,14 @@ export function createBrowserExceptionEvent(input: { error: unknown; context: Ca
         }
       });
 
+      const failureHint = detectBrowserFailureHint(normalizedError.name, normalizedError.message);
       if (context.browser_event !== undefined) {
-        (event.payload as Record<string, unknown>)["browser_event"] = context.browser_event;
+        (event.payload as Record<string, unknown>)["browser_event"] = {
+          ...context.browser_event,
+          ...(failureHint === undefined ? {} : { failure_hint: failureHint })
+        };
+      } else if (failureHint !== undefined) {
+        event.context = { ...event.context, failure_hint: failureHint };
       }
       if (context.rejection_reason !== undefined) {
         (event.payload as Record<string, unknown>)["rejection_reason"] = context.rejection_reason;

@@ -91,6 +91,8 @@ export class DebugBundleNodeSdk implements FrameworkSdkBridge {
   private readonly boundedBuffer = new BoundedEventBuffer();
   private buffer: EventEnvelope[] = this.boundedBuffer.events;
   private finalizedEvents = new WeakSet<EventEnvelope>();
+  private protectedEvents = new WeakSet<EventEnvelope>();
+  private cachedInternalSdkPaths: string[] = [];
   private inFlightCount = 0;
   private inFlightBytes = 0;
   private generation = 0;
@@ -118,7 +120,7 @@ export class DebugBundleNodeSdk implements FrameworkSdkBridge {
   private readonly diagnosticBudget = new DiagnosticCaptureBudget();
   private readonly lifecycle = new NodeLifecycleHooks({ capture: (error, fatal) => this.captureExceptionInternal(error, { handled: false }, fatal),
     log: (message, level) => this.captureLog(message, level), flush: () => this.flush() });
-  private loggerRestorers: Array<() => void> = [];
+  private loggerRestorers: Array<{ ref: WeakRef<object>; restore: () => void }> = [];
   private attachedLoggers = new WeakSet<object>();
   private exceptionIdentity = new ExceptionIdentity();
   private readonly suppressionTracker = new EventSuppressionTracker();
@@ -166,6 +168,7 @@ export class DebugBundleNodeSdk implements FrameworkSdkBridge {
             endpoint: config.endpoint ?? DEFAULT_ENDPOINT,
             fetchImpl,
             ...(config.localEventsDir === undefined ? {} : { localEventsDir: config.localEventsDir }),
+            ...(config.compressBatches === undefined ? {} : { compressBatches: config.compressBatches }),
             serviceName: service,
           })
         : {
@@ -200,9 +203,11 @@ export class DebugBundleNodeSdk implements FrameworkSdkBridge {
       transport: resolvedTransport.transport,
       ...(config.beforeSend === undefined ? {} : { beforeSend: config.beforeSend }),
       autoDetectLoggers: config.autoDetectLoggers ?? true,
+      ...(config.compressBatches === undefined ? {} : { compressBatches: config.compressBatches }),
       ...(config.resolveModule === undefined ? {} : { resolveModule: config.resolveModule }),
       ...(config.onDiagnostic === undefined ? {} : { onDiagnostic: config.onDiagnostic })
     };
+    this.cachedInternalSdkPaths = buildInternalSdkPaths(this.config);
 
     if (config.security) {
       if (
@@ -259,18 +264,22 @@ export class DebugBundleNodeSdk implements FrameworkSdkBridge {
     this.requestContextStorage.dispose();
     this.requestContextStorage = new NodeOperationContext();
 
-    for (const restore of this.loggerRestorers.reverse()) {
-      restore();
+    for (const entry of this.loggerRestorers.reverse()) {
+      if (entry.ref.deref() !== undefined) {
+        entry.restore();
+      }
     }
 
     this.loggerRestorers = [];
     this.attachedLoggers = new WeakSet<object>();
     this.exceptionIdentity = new ExceptionIdentity();
     this.config = null;
+    this.cachedInternalSdkPaths = [];
     this.evidence = new EvidenceDeliveryState();
     this.diagnosticBudget.clear();
     this.boundedBuffer.clear();
     this.finalizedEvents = new WeakSet<EventEnvelope>();
+    this.protectedEvents = new WeakSet<EventEnvelope>();
     this.inFlightCount = 0;
     this.inFlightBytes = 0;
     this.nextRetryAt = null;
@@ -317,10 +326,22 @@ export class DebugBundleNodeSdk implements FrameworkSdkBridge {
 
     this.attachedLoggers.add(loggerObject);
     if (attachment.restore !== undefined) {
-      this.loggerRestorers.push(attachment.restore);
+      // Prune garbage-collected per-request child loggers (e.g. pino-http req.log) to prevent unbounded growth.
+      if (this.loggerRestorers.length >= 16) {
+        this.loggerRestorers = this.loggerRestorers.filter((entry) => entry.ref.deref() !== undefined);
+      }
+      if (this.loggerRestorers.length < 64) {
+        this.loggerRestorers.push({ ref: new WeakRef(loggerObject), restore: attachment.restore });
+      }
     }
 
     return true;
+  }
+
+  public shouldCaptureLog(level: LogLevel): boolean {
+    const config = this.config;
+    if (config === null) return false;
+    return shouldCaptureNodeLog(config, this.remoteProbeConfig.capturePolicy, level);
   }
 
   public express(): ReturnType<typeof createExpressMiddleware> {
@@ -521,7 +542,7 @@ export class DebugBundleNodeSdk implements FrameworkSdkBridge {
       return true;
     }
 
-    return !buildInternalSdkPaths(config).includes(requestPath);
+    return !this.cachedInternalSdkPaths.includes(requestPath);
   }
 
   public probe(label: string, data: unknown, options: ProbeOptions = {}): void {
@@ -740,12 +761,15 @@ export class DebugBundleNodeSdk implements FrameworkSdkBridge {
   }
 
   private enqueueEvent(event: EventEnvelope, bypassHook = false): boolean {
-    const protectedInput = protectNodeEvent(
-      event,
-      this.config?.redactFields ?? [],
-      this.config?.redactExactFields ?? []
-    );
+    const protectedInput = this.protectedEvents.has(event)
+      ? event
+      : protectNodeEvent(
+          event,
+          this.config?.redactFields ?? [],
+          this.config?.redactExactFields ?? []
+        );
     if (protectedInput === null) return false;
+    this.protectedEvents.add(protectedInput);
     if (!bypassHook && this.config?.beforeSend !== undefined) {
       return this.enqueueInternalEvent(protectedInput);
     }
@@ -754,12 +778,17 @@ export class DebugBundleNodeSdk implements FrameworkSdkBridge {
       return false;
     }
 
-    const finalEvent = protectNodeEvent(
-      resolvedEvent,
-      this.config?.redactFields ?? [],
-      this.config?.redactExactFields ?? []
-    );
+    // Only re-run protectNodeEvent if capture rules returned a different object reference.
+    const finalEvent =
+      resolvedEvent === protectedInput
+        ? protectedInput
+        : protectNodeEvent(
+            resolvedEvent,
+            this.config?.redactFields ?? [],
+            this.config?.redactExactFields ?? []
+          );
     if (finalEvent === null) return false;
+    this.protectedEvents.add(finalEvent);
     event = finalEvent;
     const suppressionKey = buildNodeSuppressionKey(event);
     if (suppressionKey !== null && !this.suppressionTracker.shouldCapture(suppressionKey, Date.now())) {
@@ -776,9 +805,12 @@ export class DebugBundleNodeSdk implements FrameworkSdkBridge {
       return false;
     }
 
-    const protectedInput = protectNodeEvent(event, config.redactFields, config.redactExactFields);
-    if (protectedInput === null) return false;
-    event = protectedInput;
+    if (!this.protectedEvents.has(event)) {
+      const protectedInput = protectNodeEvent(event, config.redactFields, config.redactExactFields);
+      if (protectedInput === null) return false;
+      this.protectedEvents.add(protectedInput);
+      event = protectedInput;
+    }
     if (!applyBeforeSend || config.beforeSend === undefined) this.finalizedEvents.add(event);
 
     const dropped = this.boundedBuffer.admit(event, Math.max(0, config.maxBufferedEvents - this.inFlightCount),
@@ -806,6 +838,7 @@ export class DebugBundleNodeSdk implements FrameworkSdkBridge {
       this.flushTimer = null;
       void this.flushOrdinary();
     }, timeoutMs);
+    this.flushTimer.unref?.();
   }
 
   private clearFlushTimer(): void {
@@ -885,6 +918,7 @@ export class DebugBundleNodeSdk implements FrameworkSdkBridge {
       this.remoteProbePollTimer = null;
       void this.refreshRemoteProbeConfig();
     }, delayMs);
+    this.remoteProbePollTimer.unref?.();
   }
 
   private getMatchingRemoteProbeDirectives(label: string, nowMs: number): RemoteProbeDirective[] {

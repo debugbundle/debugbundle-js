@@ -1,4 +1,5 @@
-import { createEventEnvelope, type DiagnosticContextPayload, type EventEnvelope } from "@debugbundle/shared-types";
+import type { DiagnosticContextPayload, EventEnvelope } from "@debugbundle/shared-types";
+import { createEventEnvelope } from "./shared-lite.js";
 import { SDK_NAME, SDK_SCHEMA_VERSION, SDK_VERSION, type ActiveConfig, type BrowserCorrelationFields } from "./types.js";
 
 export function createBrowserDiagnosticEvent(config: ActiveConfig, payload: DiagnosticContextPayload,

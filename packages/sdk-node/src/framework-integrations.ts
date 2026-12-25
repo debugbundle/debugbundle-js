@@ -95,7 +95,6 @@ export function createExpressMiddleware(sdk: FrameworkSdkBridge): (
 
       const startedAt = Date.now();
       let requestCaptured = false;
-      const originalEnd = typeof res.end === "function" ? res.end : undefined;
 
       const finalize = (): void => {
         if (requestCaptured) {
@@ -103,16 +102,25 @@ export function createExpressMiddleware(sdk: FrameworkSdkBridge): (
         }
 
         requestCaptured = true;
-        sdk.captureRequest(
-          requestSnapshot,
-          buildResponseSnapshot({
-            ...(res.statusCode === undefined ? {} : { statusCode: res.statusCode }),
-            durationMs: Date.now() - startedAt
-          })
-        );
+        try {
+          sdk.captureRequest(
+            requestSnapshot,
+            buildResponseSnapshot({
+              ...(res.statusCode === undefined ? {} : { statusCode: res.statusCode }),
+              durationMs: Date.now() - startedAt
+            })
+          );
+        } catch {
+          // Never disrupt host Express response completion.
+        }
       };
 
-      if (originalEnd !== undefined) {
+      if (typeof res.once === "function") {
+        // Avoid mutating res.end per request; observe standard Node finish/close events instead.
+        res.once("finish", finalize);
+        res.once("close", finalize);
+      } else if (typeof res.end === "function") {
+        const originalEnd = res.end;
         res.end = (...args: unknown[]): unknown => {
           finalize();
           try { return Reflect.apply(originalEnd, res, args); } finally { if (!lifecycle.usesEvents) lifecycle.finish(); }
@@ -170,7 +178,7 @@ export function createFastifyPlugin(sdk: FrameworkSdkBridge): (
     fastify.addHook("onRequest", onRequest);
 
     const onResponse = (...args: unknown[]): void => {
-      const [request, reply] = args as [
+      const [request, reply, done] = args as [
         {
           method?: string;
           url?: string;
@@ -179,29 +187,40 @@ export function createFastifyPlugin(sdk: FrameworkSdkBridge): (
           body?: unknown;
           routeOptions?: { url?: string };
         },
-        { statusCode?: number; elapsedTime?: number }
+        { statusCode?: number; elapsedTime?: number },
+        (() => void) | undefined
       ];
 
-      const requestSnapshot = buildRequestSnapshot({
-        method: request.method,
-        path: request.url,
-        headers: request.headers,
-        query: request.query,
-        body: request.body,
-        routeTemplate: request.routeOptions?.url ?? null
-      });
-      const shouldInstrumentRequest = sdk.shouldInstrumentRequest?.bind(sdk) ?? (() => true);
-      if (!shouldInstrumentRequest(requestSnapshot)) {
-        return;
-      }
+      try {
+        const requestSnapshot = buildRequestSnapshot({
+          method: request.method,
+          path: request.url,
+          headers: request.headers,
+          query: request.query,
+          body: request.body,
+          routeTemplate: request.routeOptions?.url ?? null
+        });
+        const shouldInstrumentRequest = sdk.shouldInstrumentRequest?.bind(sdk) ?? (() => true);
+        if (!shouldInstrumentRequest(requestSnapshot)) {
+          return;
+        }
 
-      try { sdk.captureRequest(
-        requestSnapshot,
-        buildResponseSnapshot({
-          ...(reply.statusCode === undefined ? {} : { statusCode: reply.statusCode }),
-          ...(reply.elapsedTime === undefined ? {} : { durationMs: reply.elapsedTime })
-        })
-      ); } finally { sdk.finishRequestContext?.(request); }
+        try {
+          sdk.captureRequest(
+            requestSnapshot,
+            buildResponseSnapshot({
+              ...(reply.statusCode === undefined ? {} : { statusCode: reply.statusCode }),
+              ...(reply.elapsedTime === undefined ? {} : { durationMs: reply.elapsedTime })
+            })
+          );
+        } finally {
+          sdk.finishRequestContext?.(request);
+        }
+      } catch {
+        // Never block Fastify response completion.
+      } finally {
+        done?.();
+      }
     };
 
     fastify.addHook("onResponse", onResponse);
@@ -246,6 +265,7 @@ export function createFastifyPlugin(sdk: FrameworkSdkBridge): (
       });
       const shouldInstrumentRequest = sdk.shouldInstrumentRequest?.bind(sdk) ?? (() => true);
       if (!shouldInstrumentRequest(requestSnapshot)) {
+        done?.();
         return;
       }
 

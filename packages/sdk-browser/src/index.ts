@@ -1,6 +1,12 @@
 import { BrowserInternalDiagnostics, inBrowserDiagnostic } from "./internal-diagnostics.js";
 import { sanitizeTelemetry } from "@debugbundle/redaction";
-import { createEventEnvelope, type EventEnvelope } from "@debugbundle/shared-types";
+import type { EventEnvelope } from "@debugbundle/shared-types";
+import { createEventEnvelope } from "./shared-lite.js";
+import {
+  ClientNoiseShieldTracker,
+  LocalRageClickTracker,
+  matchClientNoiseShield
+} from "./client-noise-shield.js";
 import { BrowserEvidenceController } from "./evidence-controller.js";
 import { createBrowserDiagnosticEvent } from "./diagnostic-capture.js";
 import { createBrowserExceptionEvent } from "./capture-exception.js";
@@ -13,7 +19,7 @@ import {
   shouldCaptureRequestStatus
 } from "./capture-helpers.js";
 import { applyBrowserCaptureRules, buildBrowserSuppressionKey } from "./event-pipeline.js";
-import { collectDeviceInfo, installConsoleHook, installNetworkHook } from "./hooks.js";
+import { collectDeviceInfo, installConsoleHook, installNetworkHook, restoreXmlHttpRequestPrototype } from "./hooks.js";
 import { captureNativeError, captureNativeRejection } from "./native-error-hooks.js";
 import { countFormFields, readNativeField, readStructuralTarget } from "./native-fields.js";
 import { createBrowserSuppressionEvent, EventSuppressionTracker } from "./suppression.js";
@@ -105,7 +111,10 @@ export class BrowserSdk implements DebugBundleBrowserEvidenceSdk {
   private pageUnloading = false;
   private readonly internalDiagnostics = new BrowserInternalDiagnostics();
   private readonly pendingEventOptions = new WeakMap<EventEnvelope, { applyRules: boolean; countTowardSession: boolean; capturedAt: number }>();
+  private readonly protectedEvents = new WeakSet<EventEnvelope>();
   private readonly suppressionTracker = new EventSuppressionTracker();
+  private readonly clientNoiseShieldTracker = new ClientNoiseShieldTracker();
+  private readonly localRageClicks = new LocalRageClickTracker();
   private readonly probeController = new BrowserProbeController({
     getConfig: () => this.config,
     isDebugRejected: () => this.eventTransport.debugRejected,
@@ -224,8 +233,18 @@ export class BrowserSdk implements DebugBundleBrowserEvidenceSdk {
     };
 
     this.evidence.configure(config);
-    this.evidence.setLateCapture((source, payload) => this.config === null ? null :
-      createBrowserDiagnosticEvent(this.config, payload, source.correlation, source.service), (event) => this.enqueueEvent(event));
+    this.evidence.setLateCapture(
+      (source, payload) => this.config === null ? null :
+        createBrowserDiagnosticEvent(this.config, payload, source.correlation, source.service),
+      (event) => this.enqueueEvent(event),
+      (data) => {
+        this.addBreadcrumb({
+          ts: new Date().toISOString(),
+          breadcrumb_type: "console_log",
+          data
+        });
+      }
+    );
     this.evidence.update(this.config, this.remoteProbeState);
     this.eventTransport.configure(this.config);
     this.sessionSampledIn = this.config.sessionSampleRate >= 1 || Math.random() < this.config.sessionSampleRate;
@@ -397,6 +416,8 @@ export class BrowserSdk implements DebugBundleBrowserEvidenceSdk {
     this.pageUnloading = false;
     this.internalDiagnostics.reset();
     this.suppressionTracker.reset();
+    this.clientNoiseShieldTracker.reset();
+    this.localRageClicks.reset();
     this.probeController.reset();
     this.analyticsController.reset();
 
@@ -432,7 +453,7 @@ export class BrowserSdk implements DebugBundleBrowserEvidenceSdk {
     }
 
     if (this.originalXmlHttpRequest !== null) {
-      (globalThis as Record<string, unknown>)["XMLHttpRequest"] = this.originalXmlHttpRequest;
+      restoreXmlHttpRequestPrototype(this.originalXmlHttpRequest);
       this.originalXmlHttpRequest = null;
     }
   }
@@ -441,32 +462,44 @@ export class BrowserSdk implements DebugBundleBrowserEvidenceSdk {
     const windowSource = getWindowSource();
     if (windowSource !== null) {
       const onPageHide = (event: unknown): void => {
-        this.pageUnloading = true;
-        if (readNativeField(event, "persisted") !== true) {
-          this.analyticsController.captureSessionSummary();
+        try {
+          this.pageUnloading = true;
+          if (readNativeField(event, "persisted") !== true) {
+            this.analyticsController.captureSessionSummary();
+          }
+          this.flushViaBeacon();
+        } catch {
+          /* Never disrupt host pagehide lifecycle. */
         }
-        this.flushViaBeacon();
       };
       const onPageShow = (): void => {
         this.pageUnloading = false;
       };
       const onError = (event: unknown): void => {
-        if (!this.eventTransport.canCaptureDebug("frontend_exception")) return;
-        captureNativeError(event, (error, context) => this.captureException(error, context), {
-          pageUnloading: this.pageUnloading,
-          captureResourceErrors: this.config?.captureResourceErrors ?? "all",
-          onResourceBreadcrumb: (data) => {
-            this.addBreadcrumb({
-              ts: new Date().toISOString(),
-              breadcrumb_type: "console_log",
-              data
-            });
-          }
-        });
+        try {
+          if (!this.eventTransport.canCaptureDebug("frontend_exception")) return;
+          captureNativeError(event, (error, context) => this.captureException(error, context), {
+            pageUnloading: this.pageUnloading,
+            captureResourceErrors: this.config?.captureResourceErrors ?? "all",
+            onResourceBreadcrumb: (data) => {
+              this.addBreadcrumb({
+                ts: new Date().toISOString(),
+                breadcrumb_type: "console_log",
+                data
+              });
+            }
+          });
+        } catch {
+          /* Never throw inside window error listener. */
+        }
       };
       const onUnhandledRejection = (event: unknown): void => {
-        if (!this.eventTransport.canCaptureDebug("frontend_exception")) return;
-        captureNativeRejection(event, (error, context) => this.captureException(error, context));
+        try {
+          if (!this.eventTransport.canCaptureDebug("frontend_exception")) return;
+          captureNativeRejection(event, (error, context) => this.captureException(error, context));
+        } catch {
+          /* Never throw inside unhandledrejection listener. */
+        }
       };
 
       windowSource.addEventListener("pagehide", onPageHide);
@@ -483,64 +516,91 @@ export class BrowserSdk implements DebugBundleBrowserEvidenceSdk {
     const documentSource = getDocumentSource();
     if (documentSource !== null) {
       const onClick = (event: unknown): void => {
-        const captureDebugClick = this.config?.captureClicks === true;
-        const captureAnalyticsAction = this.analyticsController.shouldCaptureStructuralActions();
-        const captureAnalyticsFriction = this.analyticsController.shouldCaptureFrictionSignals();
-        if (!captureDebugClick && !captureAnalyticsAction && !captureAnalyticsFriction) {
-          return;
-        }
-
-        const targetIdentity = readNativeField(event, "target");
-        const target = readStructuralTarget(targetIdentity);
-        if (captureDebugClick) {
-          const selector = buildSelector(target);
-          if (selector !== null) {
-            this.addBreadcrumb({
-              ts: new Date().toISOString(),
-              breadcrumb_type: "click",
-              data: {
-                selector
-              }
-            });
+        try {
+          const captureDebugClick = this.config?.captureClicks === true;
+          const captureAnalyticsAction = this.analyticsController.shouldCaptureStructuralActions();
+          const captureAnalyticsFriction = this.analyticsController.shouldCaptureFrictionSignals();
+          if (!captureDebugClick && !captureAnalyticsAction && !captureAnalyticsFriction) {
+            return;
           }
-        }
 
-        if (captureAnalyticsAction) {
-          this.analyticsController.captureStructuralAction(target);
-        }
-        if (captureAnalyticsFriction) {
-          this.analyticsController.captureFrictionClick(target, targetIdentity);
+          const targetIdentity = readNativeField(event, "target");
+          const target = readStructuralTarget(targetIdentity);
+          if (captureDebugClick) {
+            const selector = buildSelector(target);
+            if (selector !== null) {
+              const nowMs = Date.now();
+              this.addBreadcrumb({
+                ts: new Date(nowMs).toISOString(),
+                breadcrumb_type: "click",
+                data: {
+                  selector
+                }
+              });
+              if (this.localRageClicks.recordClick(selector, nowMs)) {
+                this.addBreadcrumb({
+                  ts: new Date(nowMs).toISOString(),
+                  breadcrumb_type: "click",
+                  data: {
+                    selector,
+                    source: "rage_click"
+                  }
+                });
+              }
+            }
+          }
+
+          if (captureAnalyticsAction) {
+            this.analyticsController.captureStructuralAction(target);
+          }
+          if (captureAnalyticsFriction) {
+            this.analyticsController.captureFrictionClick(target, targetIdentity);
+          }
+        } catch {
+          /* Never disrupt host click handling. */
         }
       };
 
       const onSubmit = (event: unknown): void => {
-        const targetIdentity = readNativeField(event, "target");
-        const target = readStructuralTarget(targetIdentity);
-        const selector = buildSelector(target) ?? "form";
-        const fieldCount = countFormFields(targetIdentity);
+        try {
+          const targetIdentity = readNativeField(event, "target");
+          const target = readStructuralTarget(targetIdentity);
+          const selector = buildSelector(target) ?? "form";
+          const fieldCount = countFormFields(targetIdentity);
 
-        this.addBreadcrumb({
-          ts: new Date().toISOString(),
-          breadcrumb_type: "form_submit",
-          data: {
-            form: selector,
-            field_count: fieldCount
-          }
-        });
-      };
-
-      const onVisibilityChange = (): void => {
-        if (documentSource.visibilityState === "hidden") {
-          this.flushViaBeacon();
+          this.addBreadcrumb({
+            ts: new Date().toISOString(),
+            breadcrumb_type: "form_submit",
+            data: {
+              form: selector,
+              field_count: fieldCount
+            }
+          });
+        } catch {
+          /* Never disrupt host form submission. */
         }
       };
 
-      documentSource.addEventListener("click", onClick);
-      documentSource.addEventListener("submit", onSubmit);
+      const onVisibilityChange = (): void => {
+        try {
+          if (documentSource.visibilityState === "hidden") {
+            this.flushViaBeacon();
+          }
+        } catch {
+          /* Never disrupt host visibilitychange handling. */
+        }
+      };
+
+      const docEvents = documentSource as unknown as {
+        addEventListener(type: string, listener: (e: unknown) => void, options?: boolean | AddEventListenerOptions): void;
+        removeEventListener(type: string, listener: (e: unknown) => void, options?: boolean | EventListenerOptions): void;
+      };
+      docEvents.addEventListener("click", onClick, { passive: true });
+      docEvents.addEventListener("submit", onSubmit, { passive: true });
       documentSource.addEventListener("visibilitychange", onVisibilityChange);
 
-      this.registeredListeners.push(() => documentSource.removeEventListener("click", onClick));
-      this.registeredListeners.push(() => documentSource.removeEventListener("submit", onSubmit));
+      this.registeredListeners.push(() => docEvents.removeEventListener("click", onClick));
+      this.registeredListeners.push(() => docEvents.removeEventListener("submit", onSubmit));
       this.registeredListeners.push(() => documentSource.removeEventListener("visibilitychange", onVisibilityChange));
     }
 
@@ -551,12 +611,12 @@ export class BrowserSdk implements DebugBundleBrowserEvidenceSdk {
 
       historySource.pushState = (state: unknown, title: string, url?: string | URL | null): void => {
         this.originalPushState?.(state, title, url);
-        this.captureRouteChange(url);
+        try { this.captureRouteChange(url); } catch { /* Never disrupt history.pushState. */ }
       };
 
       historySource.replaceState = (state: unknown, title: string, url?: string | URL | null): void => {
         this.originalReplaceState?.(state, title, url);
-        this.captureRouteChange(url);
+        try { this.captureRouteChange(url); } catch { /* Never disrupt history.replaceState. */ }
       };
     }
 
@@ -819,6 +879,7 @@ export class BrowserSdk implements DebugBundleBrowserEvidenceSdk {
     if (config === null || this.eventTransport.debugRejected) { this.evidence.release(event); return; }
     const protectedInput = protectBrowserEvent(event, config.redactFields, config.redactExactFields);
     if (protectedInput === null) { this.evidence.release(event); return; }
+    this.protectedEvents.add(protectedInput);
     this.evidence.inheritIdentity(event, protectedInput);
     this.pendingEventOptions.set(protectedInput, { applyRules, countTowardSession, capturedAt: Date.now() });
     // Without an application hook retain the established immediate policy path.
@@ -839,9 +900,13 @@ export class BrowserSdk implements DebugBundleBrowserEvidenceSdk {
     this.pendingEventOptions.delete(event);
     const config = this.config;
     if (config === null) return null;
-    const replacement = applyBrowserBeforeSend(event, config.beforeSend);
+    const replacement = config.beforeSend === undefined ? event : applyBrowserBeforeSend(event, config.beforeSend);
     if (replacement === null || this.config !== config) return null;
-    const protectedResult = protectBrowserEvent(replacement, config.redactFields, config.redactExactFields);
+    // Skip redundant second protectBrowserEvent traversal when beforeSend is absent and input was already protected.
+    const protectedResult =
+      replacement === event && this.protectedEvents.has(event)
+        ? event
+        : protectBrowserEvent(replacement, config.redactFields, config.redactExactFields);
     if (protectedResult === null) return null;
     // A valid replacement cannot bypass authoritative level or session policy.
     if (protectedResult.event_type === "log_event" &&
@@ -850,6 +915,16 @@ export class BrowserSdk implements DebugBundleBrowserEvidenceSdk {
         !this.shouldCaptureNonExceptionEvent()) return null;
     let resolvedEvent = protectedResult;
     if (options.applyRules) {
+      const shieldMatch = matchClientNoiseShield(
+        protectedResult,
+        this.probeController.clientNoiseShield,
+        this.pageUnloading
+      );
+      if (shieldMatch !== null) {
+        this.clientNoiseShieldTracker.record(shieldMatch.shieldKey, shieldMatch.sampleTitle, options.capturedAt);
+        this.eventTransport.scheduleDebug();
+        return null;
+      }
       const result = applyBrowserCaptureRules({ config, event: protectedResult,
         currentRoute: protectedResult.event_type === "frontend_exception" ? protectedResult.payload.route ?? null : null,
         now: new Date(options.capturedAt).toISOString() });
@@ -947,6 +1022,9 @@ export class BrowserSdk implements DebugBundleBrowserEvidenceSdk {
 
     for (const aggregate of this.suppressionTracker.drainAggregates(Date.now())) {
       this.enqueueInternalEvent(createBrowserSuppressionEvent(config, aggregate), false);
+    }
+    for (const shieldEvent of this.clientNoiseShieldTracker.drainEvents(config)) {
+      this.enqueueInternalEvent(shieldEvent, false);
     }
   }
 

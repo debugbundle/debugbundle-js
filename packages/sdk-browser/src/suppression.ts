@@ -1,4 +1,5 @@
-import { createEventEnvelope, type EventEnvelope } from "@debugbundle/shared-types";
+import type { EventEnvelope } from "@debugbundle/shared-types";
+import { createEventEnvelope } from "./shared-lite.js";
 import { SDK_NAME, SDK_SCHEMA_VERSION, SDK_VERSION, type ActiveConfig } from "./types.js";
 
 const DUPLICATE_WINDOW_MS = 30_000;

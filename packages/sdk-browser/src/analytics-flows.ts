@@ -1,5 +1,5 @@
 import { sanitizeTelemetry } from "@debugbundle/redaction";
-import { classifyCaptureRuleClientFromUserAgent } from "@debugbundle/shared-types";
+import { classifyCaptureRuleClientFromUserAgent } from "./shared-lite.js";
 
 /** Explicit, bounded flow observations. This client never navigates or supplies consent UI. */
 export interface AnalyticsFlowClientOptions {

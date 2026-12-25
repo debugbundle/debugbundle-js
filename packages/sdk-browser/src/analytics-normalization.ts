@@ -1,4 +1,4 @@
-import { classifyCaptureRuleClientFromUserAgent } from "@debugbundle/shared-types";
+import { classifyCaptureRuleClientFromUserAgent } from "./shared-lite.js";
 import {
   createBrowserTraceId,
   getCryptoSource,

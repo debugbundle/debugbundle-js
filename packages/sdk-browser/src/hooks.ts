@@ -70,12 +70,41 @@ function extractResponseHeaders(response: BrowserFetchResponse): Record<string, 
   return Object.keys(extracted).length > 0 ? extracted : undefined;
 }
 
-async function captureResponseBody(response: BrowserFetchResponse): Promise<string | undefined> {
-  if (response.status >= 200 && response.status < 300) return undefined;
-  if (typeof response.clone !== "function" || typeof response.text !== "function") return undefined;
+const TEXT_DECODER = typeof TextDecoder === "function" ? new TextDecoder() : null;
 
+async function readBoundedClonedBody(cloned: BrowserFetchResponse): Promise<string | undefined> {
   try {
-    const cloned = response.clone();
+    const body = (cloned as unknown as { body?: { getReader?: () => { read(): Promise<{ done: boolean; value?: Uint8Array }>; cancel(): Promise<unknown> } } }).body;
+    if (body && typeof body.getReader === "function" && TEXT_DECODER !== null) {
+      const reader = body.getReader();
+      let collected = "";
+      let totalBytes = 0;
+      let truncated = false;
+      try {
+        while (totalBytes <= MAX_BODY_CAPTURE_BYTES) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            const remaining = MAX_BODY_CAPTURE_BYTES + 1 - totalBytes;
+            if (value.byteLength > remaining) {
+              collected += TEXT_DECODER.decode(value.subarray(0, remaining), { stream: false });
+              totalBytes += remaining;
+              truncated = true;
+              break;
+            }
+            collected += TEXT_DECODER.decode(value, { stream: true });
+            totalBytes += value.byteLength;
+          }
+        }
+        if (!truncated) {
+          collected += TEXT_DECODER.decode();
+        }
+      } finally {
+        try { void reader.cancel().catch(() => undefined); } catch { /* Best-effort reader cancel. */ }
+      }
+      if (collected.length === 0) return undefined;
+      return truncateBody(collected);
+    }
     if (typeof cloned.text !== "function") return undefined;
     const text = await cloned.text();
     if (text.length === 0) return undefined;
@@ -83,6 +112,54 @@ async function captureResponseBody(response: BrowserFetchResponse): Promise<stri
   } catch {
     return undefined;
   }
+}
+
+function cloneResponseForAsyncBodyCapture(response: BrowserFetchResponse): BrowserFetchResponse | null {
+  if (response.status >= 200 && response.status < 300) return null;
+  if (typeof response.clone !== "function") return null;
+  try {
+    return response.clone();
+  } catch {
+    return null;
+  }
+}
+
+function captureLazyCallerSentinel(): { stack?: string } | null {
+  try {
+    const sentinel: { stack?: string } = {};
+    const captureStackTrace = (
+      Error as unknown as {
+        captureStackTrace?: (target: object, constructorOpt: (...args: never[]) => unknown) => void;
+      }
+    ).captureStackTrace;
+    if (typeof captureStackTrace === "function") {
+      captureStackTrace(sentinel, captureLazyCallerSentinel);
+      return sentinel;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function formatCallerSentinel(sentinel: { stack?: string } | null, skipFrames: number, maxFrames: number): string[] {
+  const stack = sentinel?.stack;
+  if (!stack) return captureCallerTrace(skipFrames, maxFrames);
+  const lines = stack.split("\n");
+  const frames: string[] = [];
+  let frameIndex = 0;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || /^Error:?\s*$/.test(trimmed)) continue;
+    if (frameIndex < skipFrames) {
+      frameIndex++;
+      continue;
+    }
+    frames.push(trimmed.startsWith("at ") ? trimmed.slice(3) : trimmed);
+    if (frames.length >= maxFrames) break;
+    frameIndex++;
+  }
+  return frames;
 }
 
 function captureRequestBody(init: BrowserFetchInit & Record<string, unknown>): unknown {
@@ -182,6 +259,7 @@ function buildNetworkBreadcrumbData(
     responseContentLength: number | undefined;
     failureKind?: string;
     failureReason?: string;
+    online?: boolean;
   }
 ): Record<string, unknown> {
   const data: Record<string, unknown> = {
@@ -210,6 +288,9 @@ function buildNetworkBreadcrumbData(
   }
   if (extras.failureReason !== undefined) {
     data["failure_reason"] = extras.failureReason;
+  }
+  if (typeof extras.online === "boolean") {
+    data["online"] = extras.online;
   }
 
   const meta = extras.requestMetadata;
@@ -249,6 +330,17 @@ interface NetworkHookInstallResult {
   originalXmlHttpRequest: BrowserXmlHttpRequestConstructor | null;
 }
 
+const xhrRestorers = new WeakMap<BrowserXmlHttpRequestConstructor, () => void>();
+
+export function restoreXmlHttpRequestPrototype(ctor: BrowserXmlHttpRequestConstructor | null): void {
+  if (ctor === null) return;
+  const restore = xhrRestorers.get(ctor);
+  if (restore !== undefined) {
+    xhrRestorers.delete(ctor);
+    restore();
+  }
+}
+
 export function installConsoleHook(
   config: ActiveConfig | null,
   addBreadcrumb: (breadcrumb: BrowserBreadcrumb) => void
@@ -269,15 +361,19 @@ export function installConsoleHook(
     originalConsoleError = consoleSource.error.bind(consoleSource);
     consoleSource.error = (...args: unknown[]): void => {
       const result = originalConsoleError?.(...args);
-      if (inBrowserDiagnostic()) return result;
-      addBreadcrumb({
-        ts: new Date().toISOString(),
-        breadcrumb_type: "console_log",
-        data: {
-          level: "error",
-          message: stringifyConsoleArgs(args)
-        }
-      });
+      try {
+        if (inBrowserDiagnostic()) return result;
+        addBreadcrumb({
+          ts: new Date().toISOString(),
+          breadcrumb_type: "console_log",
+          data: {
+            level: "error",
+            message: stringifyConsoleArgs(args)
+          }
+        });
+      } catch {
+        /* Never disrupt host console.error. */
+      }
       return result;
     };
   }
@@ -286,15 +382,19 @@ export function installConsoleHook(
     originalConsoleWarn = consoleSource.warn.bind(consoleSource);
     consoleSource.warn = (...args: unknown[]): void => {
       const result = originalConsoleWarn?.(...args);
-      if (inBrowserDiagnostic()) return result;
-      addBreadcrumb({
-        ts: new Date().toISOString(),
-        breadcrumb_type: "console_log",
-        data: {
-          level: "warning",
-          message: stringifyConsoleArgs(args)
-        }
-      });
+      try {
+        if (inBrowserDiagnostic()) return result;
+        addBreadcrumb({
+          ts: new Date().toISOString(),
+          breadcrumb_type: "console_log",
+          data: {
+            level: "warning",
+            message: stringifyConsoleArgs(args)
+          }
+        });
+      } catch {
+        /* Never disrupt host console.warn. */
+      }
       return result;
     };
   }
@@ -329,62 +429,101 @@ export function installNetworkHook(
       input: BrowserFetchInput,
       init?: BrowserFetchInit
     ): Promise<BrowserFetchResponse> => {
+      const requestUrl = getFetchInputUrl(input);
+      const isInternalSdkUrl = requestUrl === config.endpoint || requestUrl === configEndpoint;
       const inputInit = (init ?? {}) as BrowserFetchInit & Record<string, unknown>;
       const { debugbundle: requestMetadata, headers: requestHeaders, ...forwardedInit } = inputInit;
-      const requestUrl = getFetchInputUrl(input);
       const requestMethod = getFetchMethod(input, inputInit);
-      const callerTrace = captureCallerTrace(1, 5);
-      const injectTraceHeader = shouldInjectTraceHeader(requestUrl, config.tracePropagationTargets);
+      const injectTraceHeader = !isInternalSdkUrl && shouldInjectTraceHeader(requestUrl, config.tracePropagationTargets);
       const traceId = injectTraceHeader ? createBrowserTraceId() : null;
-      const forwardedHeaders = buildForwardedHeaders(input, requestHeaders, traceId);
+      const callerSentinel = !isInternalSdkUrl && (config.captureNetwork || injectTraceHeader)
+        ? captureLazyCallerSentinel()
+        : null;
       const startedAt = Date.now();
-      try {
-        const response = await fetchSource(input, {
+
+      // Leave fetch(new Request(...)) untouched when neither trace injection nor custom metadata is needed.
+      const invokeFetch = (): Promise<BrowserFetchResponse> => {
+        if (init === undefined && traceId === null) {
+          return fetchSource(input);
+        }
+        const forwardedHeaders = buildForwardedHeaders(input, requestHeaders, traceId);
+        return fetchSource(input, {
           ...forwardedInit,
           ...(forwardedHeaders === undefined ? {} : { headers: forwardedHeaders })
         });
+      };
+
+      try {
+        const response = await invokeFetch();
         const durationMs = Date.now() - startedAt;
 
         const shouldCaptureNetworkBreadcrumb =
           config.captureNetwork === true &&
-          requestUrl !== config.endpoint &&
-          requestUrl !== configEndpoint &&
+          !isInternalSdkUrl &&
           shouldCaptureNetworkRequest(requestUrl, response.status, durationMs);
 
-        const requestBody = captureRequestBody(inputInit);
         if (shouldCaptureNetworkBreadcrumb || (injectTraceHeader && response.status >= 400)) {
-          const responseBody = await captureResponseBody(response);
+          const callerTrace = formatCallerSentinel(callerSentinel, 0, 5);
+          const requestBody = captureRequestBody(inputInit);
           const responseHeaders = extractResponseHeaders(response);
           const contentLengthHeader = response.headers?.get("content-length");
           const responseContentLength = contentLengthHeader !== null && contentLengthHeader !== undefined
             ? parseInt(contentLengthHeader, 10)
             : undefined;
+          const capturedRoute = getCurrentRoute();
+          const capturedTs = new Date().toISOString();
+          const clonedForBody = cloneResponseForAsyncBodyCapture(response);
 
-          const breadcrumb = {
-            ts: new Date().toISOString(),
-            breadcrumb_type: "network_request",
-            route: getCurrentRoute(),
-            data: buildNetworkBreadcrumbData(
-              requestUrl,
-              requestMethod,
-              response.status,
-              durationMs,
-              callerTrace,
-              {
-                requestMetadata,
-                responseBody,
-                requestBody,
-                responseHeaders,
-                responseContentLength: Number.isFinite(responseContentLength) ? responseContentLength : undefined
+          const emitCaptured = (responseBody: string | undefined): void => {
+            try {
+              const breadcrumb = {
+                ts: capturedTs,
+                breadcrumb_type: "network_request",
+                route: capturedRoute,
+                data: buildNetworkBreadcrumbData(
+                  requestUrl,
+                  requestMethod,
+                  response.status,
+                  durationMs,
+                  callerTrace,
+                  {
+                    requestMetadata,
+                    responseBody,
+                    requestBody,
+                    responseHeaders,
+                    responseContentLength: Number.isFinite(responseContentLength) ? responseContentLength : undefined
+                  }
+                )
+              } satisfies BrowserBreadcrumb;
+
+              if (shouldCaptureNetworkBreadcrumb) {
+                addBreadcrumb(breadcrumb);
               }
-            )
-          } satisfies BrowserBreadcrumb;
+              if (injectTraceHeader && response.status >= 400) {
+                captureRequestFailure(breadcrumb);
+              }
+            } catch {
+              /* Telemetry recording must never throw. */
+            }
+          };
 
-          if (shouldCaptureNetworkBreadcrumb) {
-            addBreadcrumb(breadcrumb);
-          }
-          if (injectTraceHeader && response.status >= 400) {
-            captureRequestFailure(breadcrumb);
+          if (clonedForBody !== null) {
+            // Stream-read at most MAX_BODY_CAPTURE_BYTES; race against a tiny 5ms cap so
+            // buffered small error bodies settle immediately while slow streams never block fetch().
+            const bodyPromise = readBoundedClonedBody(clonedForBody);
+            const settledEarly = await Promise.race([
+              bodyPromise.then((text) => ({ ready: true as const, text }), () => ({ ready: true as const, text: undefined })),
+              new Promise<{ ready: false }>((resolve) => {
+                setTimeout(() => resolve({ ready: false }), 5);
+              })
+            ]);
+            if (settledEarly.ready) {
+              emitCaptured(settledEarly.text);
+            } else {
+              void bodyPromise.then(emitCaptured, () => emitCaptured(undefined));
+            }
+          } else {
+            emitCaptured(undefined);
           }
         }
 
@@ -393,32 +532,38 @@ export function installNetworkHook(
         const durationMs = Date.now() - startedAt;
         const shouldCaptureFailedNetworkBreadcrumb =
           config.captureNetwork === true &&
-          requestUrl !== config.endpoint &&
-          requestUrl !== configEndpoint &&
+          !isInternalSdkUrl &&
           shouldCaptureNetworkFailure(requestUrl, durationMs);
 
         if (shouldCaptureFailedNetworkBreadcrumb) {
-          addBreadcrumb({
-            ts: new Date().toISOString(),
-            breadcrumb_type: "network_request",
-            route: getCurrentRoute(),
-            data: buildNetworkBreadcrumbData(
-              requestUrl,
-              requestMethod,
-              0,
-              durationMs,
-              callerTrace,
-              {
-                requestMetadata,
-                responseBody: undefined,
-                requestBody: captureRequestBody(inputInit),
-                responseHeaders: undefined,
-                responseContentLength: undefined,
-                failureKind: "network_error",
-                failureReason: normalizeNetworkFailureReason(error)
-              }
-            )
-          });
+          try {
+            const nav = getNavigatorSource() as { onLine?: unknown } | null;
+            const online = typeof nav?.onLine === "boolean" ? nav.onLine : undefined;
+            addBreadcrumb({
+              ts: new Date().toISOString(),
+              breadcrumb_type: "network_request",
+              route: getCurrentRoute(),
+              data: buildNetworkBreadcrumbData(
+                requestUrl,
+                requestMethod,
+                0,
+                durationMs,
+                formatCallerSentinel(callerSentinel, 0, 5),
+                {
+                  requestMetadata,
+                  responseBody: undefined,
+                  requestBody: captureRequestBody(inputInit),
+                  responseHeaders: undefined,
+                  responseContentLength: undefined,
+                  failureKind: "network_error",
+                  failureReason: normalizeNetworkFailureReason(error),
+                  ...(online === undefined ? {} : { online })
+                }
+              )
+            });
+          } catch {
+            /* Never mask original network error. */
+          }
         }
 
         throw error;
@@ -426,73 +571,116 @@ export function installNetworkHook(
     };
   }
 
+  let restoreXmlHttpRequest: (() => void) | null = null;
   if (xmlHttpRequestConstructor !== null) {
     const activeConfig = config;
-    const activeXmlHttpRequestConstructor = xmlHttpRequestConstructor;
+    const proto = (xmlHttpRequestConstructor as unknown as { prototype?: Record<string, unknown> }).prototype;
     const captureXmlHttpRequest = (url: string, method: string, statusCode: number, durationMs: number): void => {
-      const isFirstParty = shouldInjectTraceHeader(url, activeConfig.tracePropagationTargets);
-      const shouldCaptureNetworkBreadcrumb =
-        activeConfig.captureNetwork === true &&
-        url !== activeConfig.endpoint &&
-        url !== configEndpoint &&
-        shouldCaptureNetworkRequest(url, statusCode, durationMs);
+      try {
+        const isFirstParty = shouldInjectTraceHeader(url, activeConfig.tracePropagationTargets);
+        const shouldCaptureNetworkBreadcrumb =
+          activeConfig.captureNetwork === true &&
+          url !== activeConfig.endpoint &&
+          url !== configEndpoint &&
+          shouldCaptureNetworkRequest(url, statusCode, durationMs);
 
-      if (shouldCaptureNetworkBreadcrumb || (isFirstParty && statusCode >= 400)) {
-        const breadcrumb = {
-          ts: new Date().toISOString(),
-          breadcrumb_type: "network_request",
-          route: getCurrentRoute(),
-          data: {
-            url,
-            method,
-            status_code: statusCode,
-            duration_ms: durationMs
+        if (shouldCaptureNetworkBreadcrumb || (isFirstParty && statusCode >= 400)) {
+          const nav = statusCode === 0 ? (getNavigatorSource() as { onLine?: unknown } | null) : null;
+          const online = typeof nav?.onLine === "boolean" ? nav.onLine : undefined;
+          const breadcrumb = {
+            ts: new Date().toISOString(),
+            breadcrumb_type: "network_request",
+            route: getCurrentRoute(),
+            data: {
+              url,
+              method,
+              status_code: statusCode,
+              duration_ms: durationMs,
+              ...(online === undefined ? {} : { online })
+            }
+          } satisfies BrowserBreadcrumb;
+
+          if (shouldCaptureNetworkBreadcrumb) {
+            addBreadcrumb(breadcrumb);
           }
-        } satisfies BrowserBreadcrumb;
-
-        if (shouldCaptureNetworkBreadcrumb) {
-          addBreadcrumb(breadcrumb);
+          if (isFirstParty && statusCode >= 400) {
+            captureRequestFailure(breadcrumb);
+          }
         }
-        if (isFirstParty && statusCode >= 400) {
-          captureRequestFailure(breadcrumb);
-        }
+      } catch {
+        /* Never throw inside XHR loadend callback. */
       }
     };
 
-    (globalThis as Record<string, unknown>)["XMLHttpRequest"] = class WrappedXmlHttpRequest {
-      public constructor() {
-        const request = new activeXmlHttpRequestConstructor();
-        let method = "GET";
-        let url = "";
-        let startedAt = 0;
+    // Patch XMLHttpRequest.prototype in place to preserve instanceof, static constants (DONE/OPENED/UNSENT),
+    // and all 5 open() arguments without ever passing undefined for async.
+    if (proto && typeof proto["open"] === "function" && typeof proto["send"] === "function") {
+      const originalOpen = proto["open"] as (...args: unknown[]) => unknown;
+      const originalSend = proto["send"] as (...args: unknown[]) => unknown;
+      const xhrMeta = new WeakMap<object, { method: string; url: string; startedAt: number; traceInjected: boolean }>();
 
-        const originalOpen = request.open.bind(request);
-        request.open = (nextMethod: string, nextUrl: string, async?: boolean): void => {
-          method = nextMethod;
-          url = nextUrl;
-          originalOpen(nextMethod, nextUrl, async);
-          if (shouldInjectTraceHeader(nextUrl, activeConfig.tracePropagationTargets)) {
-            request.setRequestHeader("X-DebugBundle-Trace-Id", createBrowserTraceId());
+      const wrappedOpen = function (this: Record<string, unknown>, ...args: unknown[]): unknown {
+        const method = typeof args[0] === "string" ? args[0] : "GET";
+        const rawUrl = args[1];
+        const url = typeof rawUrl === "string" ? rawUrl : rawUrl instanceof URL ? rawUrl.href : String(rawUrl ?? "");
+        const result = Reflect.apply(originalOpen, this, args);
+        try {
+          let traceInjected = false;
+          if (
+            url !== activeConfig.endpoint &&
+            url !== configEndpoint &&
+            shouldInjectTraceHeader(url, activeConfig.tracePropagationTargets) &&
+            typeof this["setRequestHeader"] === "function"
+          ) {
+            try {
+              (this["setRequestHeader"] as (k: string, v: string) => void)("X-DebugBundle-Trace-Id", createBrowserTraceId());
+              traceInjected = true;
+            } catch {
+              /* State/CORS restrictions on setRequestHeader must never throw. */
+            }
           }
-        };
+          xhrMeta.set(this, { method, url, startedAt: 0, traceInjected });
+        } catch {
+          /* Never disrupt XHR.open(). */
+        }
+        return result;
+      };
 
-        const originalSend = request.send.bind(request);
-        request.send = (body?: unknown): void => {
-          startedAt = Date.now();
-          const onLoadEnd = (): void => {
-            request.removeEventListener("loadend", onLoadEnd);
-            const statusCode = typeof request.status === "number" ? request.status : 0;
-            const durationMs = Date.now() - startedAt;
-            captureXmlHttpRequest(url, method, statusCode, durationMs);
-          };
+      const wrappedSend = function (this: Record<string, unknown>, ...args: unknown[]): unknown {
+        try {
+          const meta = xhrMeta.get(this);
+          if (meta !== undefined) {
+            meta.startedAt = Date.now();
+            if (typeof this["addEventListener"] === "function") {
+              const xhr = this;
+              const onLoadEnd = (): void => {
+                try {
+                  if (typeof xhr["removeEventListener"] === "function") {
+                    (xhr["removeEventListener"] as (e: string, fn: () => void) => void)("loadend", onLoadEnd);
+                  }
+                  const statusCode = typeof xhr["status"] === "number" ? xhr["status"] : 0;
+                  const durationMs = Date.now() - meta.startedAt;
+                  captureXmlHttpRequest(meta.url, meta.method, statusCode, durationMs);
+                } catch {
+                  /* Never throw inside loadend handler. */
+                }
+              };
+              (this["addEventListener"] as (e: string, fn: () => void) => void)("loadend", onLoadEnd);
+            }
+          }
+        } catch {
+          /* Never disrupt XHR.send(). */
+        }
+        return Reflect.apply(originalSend, this, args);
+      };
 
-          request.addEventListener("loadend", onLoadEnd);
-          originalSend(body);
-        };
-
-        return request;
-      }
-    } as BrowserXmlHttpRequestConstructor;
+      proto["open"] = wrappedOpen;
+      proto["send"] = wrappedSend;
+      xhrRestorers.set(xmlHttpRequestConstructor, (): void => {
+        if (proto["open"] === wrappedOpen) proto["open"] = originalOpen;
+        if (proto["send"] === wrappedSend) proto["send"] = originalSend;
+      });
+    }
   }
 
   return {
