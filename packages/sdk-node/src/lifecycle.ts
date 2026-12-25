@@ -62,7 +62,7 @@ export class NodeLifecycleHooks {
   }
   registerShutdownFlush(): void {
     if (this.sigint !== null || this.sigterm !== null) return;
-    const makeSignalHandler = (signalName: "SIGINT" | "SIGTERM") => {
+    const makeSignalHandler = (signalName: "SIGINT" | "SIGTERM"): (() => void) => {
       const handler = (): void => {
         const hasOtherHandlers = process.listeners(signalName).some((listener) => listener !== handler);
         if (hasOtherHandlers) {

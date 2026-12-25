@@ -571,7 +571,6 @@ export function installNetworkHook(
     };
   }
 
-  let restoreXmlHttpRequest: (() => void) | null = null;
   if (xmlHttpRequestConstructor !== null) {
     const activeConfig = config;
     const proto = (xmlHttpRequestConstructor as unknown as { prototype?: Record<string, unknown> }).prototype;
@@ -622,7 +621,7 @@ export function installNetworkHook(
       const wrappedOpen = function (this: Record<string, unknown>, ...args: unknown[]): unknown {
         const method = typeof args[0] === "string" ? args[0] : "GET";
         const rawUrl = args[1];
-        const url = typeof rawUrl === "string" ? rawUrl : rawUrl instanceof URL ? rawUrl.href : String(rawUrl ?? "");
+        const url = typeof rawUrl === "string" ? rawUrl : rawUrl instanceof URL ? rawUrl.href : "";
         const result = Reflect.apply(originalOpen, this, args);
         try {
           let traceInjected = false;
@@ -646,26 +645,32 @@ export function installNetworkHook(
         return result;
       };
 
+      const attachLoadEndListener = (
+        xhr: Record<string, unknown>,
+        meta: { method: string; url: string; startedAt: number; traceInjected: boolean }
+      ): void => {
+        const onLoadEnd = (): void => {
+          try {
+            if (typeof xhr["removeEventListener"] === "function") {
+              (xhr["removeEventListener"] as (e: string, fn: () => void) => void)("loadend", onLoadEnd);
+            }
+            const statusCode = typeof xhr["status"] === "number" ? xhr["status"] : 0;
+            const durationMs = Date.now() - meta.startedAt;
+            captureXmlHttpRequest(meta.url, meta.method, statusCode, durationMs);
+          } catch {
+            /* Never throw inside loadend handler. */
+          }
+        };
+        (xhr["addEventListener"] as (e: string, fn: () => void) => void)("loadend", onLoadEnd);
+      };
+
       const wrappedSend = function (this: Record<string, unknown>, ...args: unknown[]): unknown {
         try {
           const meta = xhrMeta.get(this);
           if (meta !== undefined) {
             meta.startedAt = Date.now();
             if (typeof this["addEventListener"] === "function") {
-              const xhr = this;
-              const onLoadEnd = (): void => {
-                try {
-                  if (typeof xhr["removeEventListener"] === "function") {
-                    (xhr["removeEventListener"] as (e: string, fn: () => void) => void)("loadend", onLoadEnd);
-                  }
-                  const statusCode = typeof xhr["status"] === "number" ? xhr["status"] : 0;
-                  const durationMs = Date.now() - meta.startedAt;
-                  captureXmlHttpRequest(meta.url, meta.method, statusCode, durationMs);
-                } catch {
-                  /* Never throw inside loadend handler. */
-                }
-              };
-              (this["addEventListener"] as (e: string, fn: () => void) => void)("loadend", onLoadEnd);
+              attachLoadEndListener(this, meta);
             }
           }
         } catch {

@@ -519,11 +519,11 @@ export const ExceptionEvidenceV1Schema = {
 
 export function validateResolvedCapturePolicyPartial(value: unknown): boolean {
   if (!isRecord(value)) return false;
-  if (value["preset"] !== undefined && !["minimal", "balanced", "investigative"].includes(String(value["preset"]))) return false;
-  if (value["capture_logs"] !== undefined && !["off", "error", "warning", "info"].includes(String(value["capture_logs"]))) return false;
-  if (value["capture_request_events"] !== undefined && !["off", "failures_only", "filtered", "all"].includes(String(value["capture_request_events"]))) return false;
-  if (value["capture_breadcrumbs"] !== undefined && !["local_only", "exception_only", "standalone"].includes(String(value["capture_breadcrumbs"]))) return false;
-  if (value["capture_probe_events"] !== undefined && !["buffer_only", "standalone_when_activated"].includes(String(value["capture_probe_events"]))) return false;
+  if (value["preset"] !== undefined && (typeof value["preset"] !== "string" || !["minimal", "balanced", "investigative"].includes(value["preset"]))) return false;
+  if (value["capture_logs"] !== undefined && (typeof value["capture_logs"] !== "string" || !["off", "error", "warning", "info"].includes(value["capture_logs"]))) return false;
+  if (value["capture_request_events"] !== undefined && (typeof value["capture_request_events"] !== "string" || !["off", "failures_only", "filtered", "all"].includes(value["capture_request_events"]))) return false;
+  if (value["capture_breadcrumbs"] !== undefined && (typeof value["capture_breadcrumbs"] !== "string" || !["local_only", "exception_only", "standalone"].includes(value["capture_breadcrumbs"]))) return false;
+  if (value["capture_probe_events"] !== undefined && (typeof value["capture_probe_events"] !== "string" || !["buffer_only", "standalone_when_activated"].includes(value["capture_probe_events"]))) return false;
   if (value["capture_diagnostic_context"] !== undefined && typeof value["capture_diagnostic_context"] !== "boolean") return false;
   if (value["immediate_client_error_statuses"] !== undefined) {
     if (!Array.isArray(value["immediate_client_error_statuses"]) ||
@@ -671,7 +671,7 @@ export const EventEnvelopeSchema = {
       if (payload["device"] !== undefined && payload["device"] !== null) {
         const d = payload["device"];
         if (!isRecord(d) || (typeof d["device_type"] !== "string" || !DEVICE_TYPES.has(d["device_type"]))) return fail("Invalid device");
-        if (d["color_scheme_preference"] !== null && !COLOR_SCHEMES.has(String(d["color_scheme_preference"]))) return fail("Invalid color_scheme_preference");
+        if (d["color_scheme_preference"] !== null && (typeof d["color_scheme_preference"] !== "string" || !COLOR_SCHEMES.has(d["color_scheme_preference"]))) return fail("Invalid color_scheme_preference");
       }
       if (payload["exception_evidence"] !== undefined) {
         const parsed = ExceptionEvidenceV1Schema.safeParse(payload["exception_evidence"]);
