@@ -6,6 +6,7 @@ export default defineConfig({
     // resources. Run files serially so those application-level boundaries stay
     // isolated and deterministic under constrained CI runners.
     fileParallelism: false,
+    setupFiles: ["./tests/setup.ts"],
     include: ["tests/**/*.test.ts"],
     exclude: ["packages/**/dist/**"],
     coverage: {
