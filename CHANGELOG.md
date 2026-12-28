@@ -7,6 +7,12 @@ is required for the migrated SDK dependency graph.
 
 ## [Unreleased]
 
+## [3.7.3] - 2026-12-28
+
+### Security
+
+- Scope the `@debugbundle/sdk-browser` `/v1/sdk/config` `sessionStorage` cache key with a non-reversible digest of `projectToken` so multiple DebugBundle projects sharing the same origin, `service`, and `environment` in one browser tab never reuse each other's cached remote config (while continuing to keep raw project tokens out of `sessionStorage`).
+
 ## [3.7.2] - 2026-12-25
 
 ### Fixed

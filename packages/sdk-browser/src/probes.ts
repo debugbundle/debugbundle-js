@@ -58,9 +58,20 @@ function writeCachedConfig(cacheKey: string, payload: unknown, etag: string | nu
   }
 }
 
-function configCacheKey(config: ActiveConfig): string {
-  // Never store raw project token in sessionStorage; key by endpoint + service + env + analytics flag.
-  return `debugbundle:sdk_config:${config.endpoint}:${config.service}:${config.environment}:${config.requestsAnalyticsConfig ? "a1" : "a0"}`;
+function tokenCacheDigest(token: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < token.length; i += 1) {
+    const code = token.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193);
+    h2 = Math.imul(h2 ^ (code + i), 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+function configCacheKey(config: ActiveConfig, projectToken: string): string {
+  // Never store raw project token in sessionStorage; scope by endpoint + service + env + analytics flag + non-reversible token digest.
+  return `debugbundle:sdk_config:${config.endpoint}:${config.service}:${config.environment}:${config.requestsAnalyticsConfig ? "a1" : "a0"}:${tokenCacheDigest(projectToken)}`;
 }
 
 /** Legacy config parsing stays permissive. Capability proof additionally
@@ -216,7 +227,7 @@ export class BrowserProbeController {
     if (config === null || config.fetchImpl === null || config.transportMode !== "direct" || config.projectToken === null) {
       return;
     }
-    const cacheKey = configCacheKey(config);
+    const cacheKey = configCacheKey(config, config.projectToken);
     const cached = readCachedConfig(cacheKey);
     if (cached !== null && Date.now() - cached.cachedAt < CONFIG_CACHE_TTL_MS && this.pendingTriggerToken === null) {
       await this.applyRemotePayload(config, cached.payload, 200);

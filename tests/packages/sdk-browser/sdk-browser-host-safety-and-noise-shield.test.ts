@@ -534,6 +534,43 @@ describe("sdk-browser host safety, slim runtime, and client noise shield", () =>
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect(controller2.clientNoiseShield?.enabled).toBe(true);
 
+    // 2b. Different projectToken on same origin/service/env -> isolated cache entry without raw token in key
+    const otherToken = "dbundle_proj_other_secret_token";
+    const otherFetch = vi.fn().mockResolvedValue({
+      status: 200,
+      headers: { get: () => '"v2"' },
+      json: async () => ({
+        probes_enabled: false,
+        remote_probes_enabled: false,
+        active_probes: [],
+        capture_policy: { preset: "minimal" },
+        client_noise_shield: { enabled: false, filter_bots_and_crawlers: false }
+      })
+    });
+    const otherConfig = { ...activeConfig, projectToken: otherToken, fetchImpl: otherFetch } as unknown as ActiveConfig;
+    const controllerOther = new BrowserProbeController({
+      getConfig: () => otherConfig,
+      isDebugRejected: () => false,
+      isSessionSampledIn: () => true,
+      emitProbeEvent: vi.fn(),
+      applyRemoteAnalytics: vi.fn(),
+      observeEvidence: vi.fn()
+    });
+    await controllerOther.initialize();
+    expect(otherFetch).toHaveBeenCalledTimes(1);
+    expect(controllerOther.clientNoiseShield?.enabled).toBe(false);
+    expect(store.size).toBe(2);
+    for (const key of store.keys()) {
+      expect(key).not.toContain("dbundle_proj_test");
+      expect(key).not.toContain(otherToken);
+    }
+    controllerOther.reset();
+    // Remove second key so step 3 inspects the original activeConfig entry
+    const [firstKey] = Array.from(store.keys());
+    for (const key of Array.from(store.keys())) {
+      if (key !== firstKey) store.delete(key);
+    }
+
     // 3. Expired cache with ETag -> sends If-None-Match and handles 304 Not Modified
     const [cacheKey] = Array.from(store.keys());
     const oldEntry = JSON.parse(store.get(cacheKey!)!) as Record<string, unknown>;
