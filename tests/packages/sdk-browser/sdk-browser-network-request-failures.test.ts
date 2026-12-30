@@ -413,4 +413,26 @@ describe("browser SDK network request failures", () => {
       failure_reason: "Failed to fetch"
     });
   });
+
+  it("should never reject a successful fetch call when Error.prepareStackTrace returns non-string or throws", async (): Promise<void> => {
+    const { sdk, fetchMock } = createSdk({ breadcrumbsOnErrorOnly: false });
+
+    await settleAsyncInit();
+    fetchMock.mockClear();
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 500 });
+
+    const originalPrepare = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+    Object.defineProperty(Error, "prepareStackTrace", {
+      configurable: true,
+      value: () => []
+    });
+    try {
+      const browserFetch = globalThis.fetch as unknown as (input: string, init?: { method?: string }) => Promise<{ status: number }>;
+      await expect(browserFetch("/v1/billing/checkout", { method: "POST" })).resolves.toMatchObject({ status: 500 });
+    } finally {
+      if (originalPrepare) Object.defineProperty(Error, "prepareStackTrace", originalPrepare);
+      else Reflect.deleteProperty(Error, "prepareStackTrace");
+    }
+    await sdk.flush();
+  });
 });

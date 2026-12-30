@@ -257,6 +257,46 @@ describe("sdk-node framework and logger integrations", () => {
     }
   });
 
+  it("should skip 4xx client errors in fastify onError so invalid JSON and body-limit rejections do not emit backend_exception", async (): Promise<void> => {
+    const { sdk, transport } = createSdk();
+    const hooks: Record<string, (...args: unknown[]) => unknown> = {};
+    const fastify = {
+      log: {
+        info: vi.fn(),
+        warn: vi.fn(),
+        error: vi.fn()
+      },
+      addHook: vi.fn((name: string, handler: (...args: unknown[]) => unknown) => {
+        hooks[name] = handler;
+      })
+    };
+
+    sdk.fastify()(fastify, {}, () => undefined);
+
+    const invalidJsonErr = Object.assign(new Error("Body is not valid JSON"), { statusCode: 400 });
+    const tooLargeErr = Object.assign(new Error("Request body is too large"), { statusCode: 413 });
+    const done1 = vi.fn();
+    const done2 = vi.fn();
+    await hooks["onError"]?.(
+      { method: "POST", url: "/v1/security/events", headers: {}, query: {} },
+      { statusCode: 400 },
+      invalidJsonErr,
+      done1
+    );
+    await hooks["onError"]?.(
+      { method: "POST", url: "/v1/security/events", headers: {}, query: {} },
+      { statusCode: 413 },
+      tooLargeErr,
+      done2
+    );
+
+    await sdk.flush();
+
+    expect(done1).toHaveBeenCalledTimes(1);
+    expect(done2).toHaveBeenCalledTimes(1);
+    expect(getTransportEvents(transport).filter((event) => event.event_type === "backend_exception")).toEqual([]);
+  });
+
   it("should ignore sdk self-ingestion routes during fastify request instrumentation", async (): Promise<void> => {
     const { sdk, transport } = createSdk({
       endpoint: "http://127.0.0.1:3000/v1/events"
@@ -404,5 +444,42 @@ describe("sdk-node framework and logger integrations", () => {
         (event) => event.event_type === "probe_event" && event.payload.probe_label_pattern === "checkout.*"
       )
     ).toBeDefined();
+  });
+
+  it("keeps Fastify onError fail-open and always calls done even with throwing statusCode getters", async () => {
+    const { sdk, transport } = createSdk();
+    const hooks = new Map<string, (...args: unknown[]) => void>();
+    const plugin = sdk.fastify();
+    plugin(
+      {
+        addHook: (name: string, fn: (...args: unknown[]) => void) => {
+          hooks.set(name, fn);
+        }
+      },
+      {},
+      () => undefined
+    );
+    const onError = hooks.get("onError");
+    expect(onError).toBeDefined();
+
+    const hostileError = new Error("hostile status");
+    Object.defineProperty(hostileError, "statusCode", {
+      get() {
+        throw new Error("getter exploded");
+      }
+    });
+    const done = vi.fn();
+    expect(() =>
+      onError?.(
+        { method: "POST", url: "/v1/boom", headers: {}, query: {}, routeOptions: { url: "/v1/boom" } },
+        { statusCode: 500 },
+        hostileError,
+        done
+      )
+    ).not.toThrow();
+    expect(done).toHaveBeenCalledTimes(1);
+
+    await sdk.flush();
+    expect(getEventTypes(transport)).toContain("backend_exception");
   });
 });

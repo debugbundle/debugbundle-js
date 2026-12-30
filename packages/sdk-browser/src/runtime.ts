@@ -355,22 +355,27 @@ export function normalizeBrowserErrorEvent(
 }
 
 export function captureCallerTrace(skipFrames: number, maxFrames: number): string[] {
-  const sentinel: { stack?: string } = {};
-  const captureStackTrace = (
-    Error as unknown as {
-      captureStackTrace?: (target: object, constructorOpt: (...args: never[]) => unknown) => void;
+  let stack: unknown;
+  try {
+    const sentinel: { stack?: unknown } = {};
+    const captureStackTrace = (
+      Error as unknown as {
+        captureStackTrace?: (target: object, constructorOpt: (...args: never[]) => unknown) => void;
+      }
+    ).captureStackTrace;
+
+    if (typeof captureStackTrace === "function") {
+      captureStackTrace(sentinel, captureCallerTrace);
+    } else {
+      sentinel.stack = new Error().stack ?? "";
+      skipFrames += 1;
     }
-  ).captureStackTrace;
 
-  if (typeof captureStackTrace === "function") {
-    captureStackTrace(sentinel, captureCallerTrace);
-  } else {
-    sentinel.stack = new Error().stack ?? "";
-    skipFrames += 1;
+    stack = sentinel.stack;
+  } catch {
+    return [];
   }
-
-  const stack = sentinel.stack;
-  if (!stack) return [];
+  if (typeof stack !== "string" || stack.length === 0) return [];
 
   const lines = stack.split("\n");
   const frames: string[] = [];

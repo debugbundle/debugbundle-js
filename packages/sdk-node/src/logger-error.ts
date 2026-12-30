@@ -34,14 +34,25 @@ export function nativeLoggerContext(value: unknown): CaptureLogContext {
   return result !== null && typeof result === "object" && !Array.isArray(result) ? result as CaptureLogContext : {};
 }
 
+function isSafeErrorObject(value: unknown): value is Error {
+  if (value === null || typeof value !== "object" || types.isProxy(value)) return false;
+  if (types.isNativeError(value)) return true;
+  let proto = Object.getPrototypeOf(value) as object | null;
+  for (let depth = 0; proto !== null && depth < 8; depth++) {
+    if (types.isProxy(proto)) return false;
+    if (proto === Error.prototype) return true;
+    proto = Object.getPrototypeOf(proto) as object | null;
+  }
+  return false;
+}
+
 /** Inspect only known data slots; no custom getters, serializers or retained raw records. */
 export function nativeLoggedError(value: unknown): Error | undefined {
   if (value === null || typeof value !== "object" || types.isProxy(value)) return undefined;
-  if (types.isNativeError(value)) return value;
+  if (isSafeErrorObject(value)) return value;
   for (const key of ["err", "error", "exception"]) {
     const field = Object.getOwnPropertyDescriptor(value, key);
-    if (field && "value" in field && field.value !== null && typeof field.value === "object" &&
-        !types.isProxy(field.value) && types.isNativeError(field.value)) return field.value;
+    if (field && "value" in field && isSafeErrorObject(field.value)) return field.value;
   }
   return undefined;
 }

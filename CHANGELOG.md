@@ -7,6 +7,11 @@ is required for the migrated SDK dependency graph.
 
 ## [Unreleased]
 
+## [3.7.4] - 2026-12-30
+
+- `@debugbundle/sdk-node`: Skip 4xx Fastify errors in `onError` (handled as `request_event` instead of `backend_exception`), wrap `onError` fail-open with proxy-safe integer `statusCode` validation and `finally { done?.(); }`, allow stock Node 24+/26 built-in `ErrorPrepareStackTrace` (with proxy-safe identity check), accept proxy-free `Error.prototype` subclasses (`FastifyError`) and native `DOMException` getters, and accept materialized own `stack` strings.
+- `@debugbundle/sdk-browser`: Separate `fetch()` invocation from post-response telemetry so instrumentation cannot mask responses or rejections, eagerly capture `Error.prototype.stack` / `DOMException.prototype.stack` getters at module load with identity checks (never invoking post-load hostile getters), flag non-string own `stack` data values as unsafe, avoid double-calling `Error.prepareStackTrace` in `formatCallerSentinel`, and support materialized own cause stacks.
+
 ## [3.7.3] - 2026-12-28
 
 ### Security

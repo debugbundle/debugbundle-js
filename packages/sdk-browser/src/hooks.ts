@@ -142,9 +142,15 @@ function captureLazyCallerSentinel(): { stack?: string } | null {
   }
 }
 
-function formatCallerSentinel(sentinel: { stack?: string } | null, skipFrames: number, maxFrames: number): string[] {
-  const stack = sentinel?.stack;
-  if (!stack) return captureCallerTrace(skipFrames, maxFrames);
+function formatCallerSentinel(sentinel: { stack?: unknown } | null, skipFrames: number, maxFrames: number): string[] {
+  if (sentinel === null) return captureCallerTrace(skipFrames, maxFrames);
+  let stack: unknown;
+  try {
+    stack = sentinel.stack;
+  } catch {
+    return [];
+  }
+  if (typeof stack !== "string" || stack.length === 0) return [];
   const lines = stack.split("\n");
   const frames: string[] = [];
   let frameIndex = 0;
@@ -453,8 +459,51 @@ export function installNetworkHook(
         });
       };
 
+      let response: BrowserFetchResponse;
       try {
-        const response = await invokeFetch();
+        response = await invokeFetch();
+      } catch (error) {
+        try {
+          const durationMs = Date.now() - startedAt;
+          const shouldCaptureFailedNetworkBreadcrumb =
+            config.captureNetwork === true &&
+            !isInternalSdkUrl &&
+            shouldCaptureNetworkFailure(requestUrl, durationMs);
+
+          if (shouldCaptureFailedNetworkBreadcrumb) {
+            const nav = getNavigatorSource() as { onLine?: unknown } | null;
+            const online = typeof nav?.onLine === "boolean" ? nav.onLine : undefined;
+            addBreadcrumb({
+              ts: new Date().toISOString(),
+              breadcrumb_type: "network_request",
+              route: getCurrentRoute(),
+              data: buildNetworkBreadcrumbData(
+                requestUrl,
+                requestMethod,
+                0,
+                durationMs,
+                formatCallerSentinel(callerSentinel, 0, 5),
+                {
+                  requestMetadata,
+                  responseBody: undefined,
+                  requestBody: captureRequestBody(inputInit),
+                  responseHeaders: undefined,
+                  responseContentLength: undefined,
+                  failureKind: "network_error",
+                  failureReason: normalizeNetworkFailureReason(error),
+                  ...(online === undefined ? {} : { online })
+                }
+              )
+            });
+          }
+        } catch {
+          /* Never mask original network error. */
+        }
+
+        throw error;
+      }
+
+      try {
         const durationMs = Date.now() - startedAt;
 
         const shouldCaptureNetworkBreadcrumb =
@@ -526,48 +575,11 @@ export function installNetworkHook(
             emitCaptured(undefined);
           }
         }
-
-        return response;
-      } catch (error) {
-        const durationMs = Date.now() - startedAt;
-        const shouldCaptureFailedNetworkBreadcrumb =
-          config.captureNetwork === true &&
-          !isInternalSdkUrl &&
-          shouldCaptureNetworkFailure(requestUrl, durationMs);
-
-        if (shouldCaptureFailedNetworkBreadcrumb) {
-          try {
-            const nav = getNavigatorSource() as { onLine?: unknown } | null;
-            const online = typeof nav?.onLine === "boolean" ? nav.onLine : undefined;
-            addBreadcrumb({
-              ts: new Date().toISOString(),
-              breadcrumb_type: "network_request",
-              route: getCurrentRoute(),
-              data: buildNetworkBreadcrumbData(
-                requestUrl,
-                requestMethod,
-                0,
-                durationMs,
-                formatCallerSentinel(callerSentinel, 0, 5),
-                {
-                  requestMetadata,
-                  responseBody: undefined,
-                  requestBody: captureRequestBody(inputInit),
-                  responseHeaders: undefined,
-                  responseContentLength: undefined,
-                  failureKind: "network_error",
-                  failureReason: normalizeNetworkFailureReason(error),
-                  ...(online === undefined ? {} : { online })
-                }
-              )
-            });
-          } catch {
-            /* Never mask original network error. */
-          }
-        }
-
-        throw error;
+      } catch {
+        /* Telemetry recording must never disrupt a successful host fetch() call. */
       }
+
+      return response;
     };
   }
 

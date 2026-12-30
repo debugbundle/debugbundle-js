@@ -1,3 +1,4 @@
+import { types } from "node:util";
 import { watchNodeRequestEnd } from "./request-lifecycle.js";
 import type {
   CaptureRequestInput,
@@ -225,15 +226,20 @@ export function createFastifyPlugin(sdk: FrameworkSdkBridge): (
 
     fastify.addHook("onResponse", onResponse);
 
-    const resolveFastifyErrorStatusCode = (replyStatusCode: number | undefined, error: unknown): number => {
-      if (typeof error === "object" && error !== null) {
-        const statusCode = "statusCode" in error ? (error as { statusCode?: unknown }).statusCode : undefined;
-        if (typeof statusCode === "number" && Number.isFinite(statusCode) && statusCode >= 400) {
-          return statusCode;
+    const resolveFastifyErrorStatusCode = (replyStatusCode: unknown, error: unknown): number => {
+      if (typeof error === "object" && error !== null && !types.isProxy(error)) {
+        try {
+          const descriptor = Object.getOwnPropertyDescriptor(error, "statusCode");
+          const statusCode: unknown = descriptor && "value" in descriptor ? descriptor.value : undefined;
+          if (typeof statusCode === "number" && Number.isInteger(statusCode) && statusCode >= 400 && statusCode <= 599) {
+            return statusCode;
+          }
+        } catch {
+          // Never execute hostile statusCode accessors.
         }
       }
 
-      if (typeof replyStatusCode === "number" && Number.isFinite(replyStatusCode) && replyStatusCode >= 400) {
+      if (typeof replyStatusCode === "number" && Number.isInteger(replyStatusCode) && replyStatusCode >= 400 && replyStatusCode <= 599) {
         return replyStatusCode;
       }
 
@@ -249,35 +255,45 @@ export function createFastifyPlugin(sdk: FrameworkSdkBridge): (
           query?: Record<string, unknown>;
           body?: unknown;
           routeOptions?: { url?: string };
-        },
-        { statusCode?: number },
+        } | undefined,
+        { statusCode?: number } | undefined,
         unknown,
         (() => void) | undefined
       ];
 
-      const requestSnapshot = buildRequestSnapshot({
-        method: request.method,
-        path: request.url,
-        headers: request.headers,
-        query: request.query,
-        body: request.body,
-        routeTemplate: request.routeOptions?.url ?? null
-      });
-      const shouldInstrumentRequest = sdk.shouldInstrumentRequest?.bind(sdk) ?? (() => true);
-      if (!shouldInstrumentRequest(requestSnapshot)) {
+      try {
+        const requestSnapshot = buildRequestSnapshot({
+          method: request?.method,
+          path: request?.url,
+          headers: request?.headers,
+          query: request?.query,
+          body: request?.body,
+          routeTemplate: request?.routeOptions?.url ?? null
+        });
+        const shouldInstrumentRequest = sdk.shouldInstrumentRequest?.bind(sdk) ?? (() => true);
+        if (!shouldInstrumentRequest(requestSnapshot)) {
+          return;
+        }
+
+        const statusCode = resolveFastifyErrorStatusCode(reply?.statusCode, error);
+        // 4xx Fastify errors (invalid JSON, payload too large, schema validation)
+        // are client errors handled via onResponse request_event capture, not backend exceptions.
+        if (statusCode >= 400 && statusCode < 500) {
+          return;
+        }
+
+        sdk.captureException(error, {
+          handled: false,
+          request: requestSnapshot,
+          response: buildResponseSnapshot({
+            statusCode
+          })
+        });
+      } catch {
+        // Never disrupt Fastify error handling.
+      } finally {
         done?.();
-        return;
       }
-
-      sdk.captureException(error, {
-        handled: false,
-        request: requestSnapshot,
-        response: buildResponseSnapshot({
-          statusCode: resolveFastifyErrorStatusCode(reply.statusCode, error)
-        })
-      });
-
-      done?.();
     };
 
     fastify.addHook("onError", onError);

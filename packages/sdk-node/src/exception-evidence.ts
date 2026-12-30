@@ -7,6 +7,32 @@ export interface NodeExceptionSnapshot { legacy: LegacyError; evidence?: Excepti
 type Node = ExceptionEvidenceV1["nodes"][number];
 const NativeError = Error;
 let nativeStackDescriptor: PropertyDescriptor | undefined;
+const initialPrepareDescriptor = Object.getOwnPropertyDescriptor(NativeError, "prepareStackTrace");
+const initialPrepareFn: ((...args: unknown[]) => unknown) | undefined =
+  initialPrepareDescriptor &&
+  "value" in initialPrepareDescriptor &&
+  typeof initialPrepareDescriptor.value === "function"
+    ? (initialPrepareDescriptor.value as (...args: unknown[]) => unknown)
+    : undefined;
+const builtinPrepareStackTrace: unknown = (() => {
+  if (initialPrepareFn === undefined || types.isProxy(initialPrepareFn)) return undefined;
+  try {
+    return initialPrepareFn.name === "ErrorPrepareStackTrace" &&
+      Function.prototype.toString.call(initialPrepareFn).includes("internalPrepareStackTrace")
+      ? initialPrepareFn
+      : undefined;
+  } catch {
+    return undefined;
+  }
+})();
+const domExceptionProto: object | null =
+  typeof DOMException === "function" ? (DOMException.prototype as object) : null;
+const nativeDomNameDescriptor = domExceptionProto
+  ? Object.getOwnPropertyDescriptor(domExceptionProto, "name")
+  : undefined;
+const nativeDomMessageDescriptor = domExceptionProto
+  ? Object.getOwnPropertyDescriptor(domExceptionProto, "message")
+  : undefined;
 
 /** No enumeration, user getters, custom formatting/unwrap or raw-object
  * retention. Node's native brand/proxy checks precede all own-descriptor reads. */
@@ -26,8 +52,20 @@ export function snapshotNodeException(input: unknown, enabled: boolean, options:
       if (types.isProxy(current)) { unsafe = true; break; }
       const descriptor = Object.getOwnPropertyDescriptor(current, key);
       if (descriptor) {
-        if (!("value" in descriptor) || (descriptor.value !== undefined && typeof descriptor.value !== "string")) { unsafe = true; return undefined; }
-        return descriptor.value as string | undefined;
+        if ("value" in descriptor) {
+          if (descriptor.value !== undefined && typeof descriptor.value !== "string") { unsafe = true; return undefined; }
+          return descriptor.value as string | undefined;
+        }
+        const nativeDescriptor =
+          key === "name" ? nativeDomNameDescriptor : key === "message" ? nativeDomMessageDescriptor : undefined;
+        if (nativeDescriptor?.get !== undefined && descriptor.get === nativeDescriptor.get) {
+          try {
+            const resolved: unknown = descriptor.get.call(value);
+            return typeof resolved === "string" ? resolved : undefined;
+          } catch { unsafe = true; return undefined; }
+        }
+        unsafe = true;
+        return undefined;
       }
       current = Object.getPrototypeOf(current) as object | null;
     }
@@ -36,20 +74,27 @@ export function snapshotNodeException(input: unknown, enabled: boolean, options:
   };
   const name = (value: object): string => text(stringField(value, "name"), "Error");
   const stack = (value: object): string | null => {
-    // V8 can materialise a lazy stack even for getOwnPropertyDescriptor. Refuse
-    // custom formatters and unbounded stack limits before touching that property.
+    // V8 can materialise a lazy stack via its getter. Refuse custom formatters
+    // and unbounded stack limits before invoking a lazy stack accessor, while
+    // permitting stock Node's built-in ErrorPrepareStackTrace and own data strings.
     const errorName = stringField(value, "name"), errorMessage = stringField(value, "message");
     if (unsafe) return null;
     if ((errorName?.length ?? 0) > 256 || (errorMessage?.length ?? 0) > (fatal ? 512 : 2048)) { truncated = true; return null; }
-    const prepare = Object.getOwnPropertyDescriptor(NativeError, "prepareStackTrace");
-    const limit = Object.getOwnPropertyDescriptor(NativeError, "stackTraceLimit");
-    if ((prepare && (!("value" in prepare) || prepare.value !== undefined)) || !limit || !("value" in limit) || typeof limit.value !== "number" || limit.value > 64 || limit.value < 0) {
-      unsafe = true; return null;
-    }
     const descriptor = Object.getOwnPropertyDescriptor(value, "stack");
     let result: unknown;
-    if (descriptor && "value" in descriptor) result = descriptor.value;
-    else if (descriptor?.get) {
+    if (descriptor && "value" in descriptor) {
+      result = descriptor.value;
+    } else if (descriptor?.get) {
+      const prepare = Object.getOwnPropertyDescriptor(NativeError, "prepareStackTrace");
+      const limit = Object.getOwnPropertyDescriptor(NativeError, "stackTraceLimit");
+      const prepareAllowed =
+        !prepare ||
+        ("value" in prepare &&
+          (prepare.value === undefined ||
+            (builtinPrepareStackTrace !== undefined && prepare.value === builtinPrepareStackTrace)));
+      if (!prepareAllowed || !limit || !("value" in limit) || typeof limit.value !== "number" || limit.value > 64 || limit.value < 0) {
+        unsafe = true; return null;
+      }
       // Newer V8 exposes a shared engine stack accessor. Resolve its identity
       // from an SDK-owned native error only after checking formatter/field safety.
       nativeStackDescriptor ??= Object.getOwnPropertyDescriptor(new NativeError(), "stack");
@@ -59,7 +104,17 @@ export function snapshotNodeException(input: unknown, enabled: boolean, options:
     if (result !== undefined && result !== null && typeof result !== "string") unsafe = true;
     return typeof result === "string" && result.length > 0 ? result : null;
   };
-  const native = (value: unknown): value is Error => value !== null && typeof value === "object" && !types.isProxy(value) && types.isNativeError(value);
+  const native = (value: unknown): value is Error => {
+    if (value === null || typeof value !== "object" || types.isProxy(value)) return false;
+    if (types.isNativeError(value)) return true;
+    let proto = Object.getPrototypeOf(value) as object | null;
+    for (let depth = 0; proto !== null && depth < 8; depth++) {
+      if (types.isProxy(proto)) { unsafe = true; return false; }
+      if (proto === NativeError.prototype) return true;
+      proto = Object.getPrototypeOf(proto) as object | null;
+    }
+    return false;
+  };
   const outer = native(input) ? { name: name(input), message: text(stringField(input, "message"), "Unknown error"), stack: stack(input) ?? "unavailable" } : {
     name: "Error", message: typeof input === "string" && input.length > 0 ? input : "Unknown error", stack: "unavailable"
   };

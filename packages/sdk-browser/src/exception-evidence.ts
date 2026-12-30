@@ -6,9 +6,22 @@ interface LegacyError { name: string; message: string; stack: string }
 type Node = ExceptionEvidenceV1["nodes"][number];
 const NativeError = Error;
 let nativeStackDescriptor: PropertyDescriptor | undefined;
+const nativeProtoStackDescriptor = Object.getOwnPropertyDescriptor(NativeError.prototype, "stack");
+const domExceptionProto: object | null =
+  typeof DOMException === "function" ? (DOMException.prototype as object) : null;
+const nativeDomStackDescriptor = domExceptionProto
+  ? Object.getOwnPropertyDescriptor(domExceptionProto, "stack")
+  : undefined;
+const nativeDomNameDescriptor = domExceptionProto
+  ? Object.getOwnPropertyDescriptor(domExceptionProto, "name")
+  : undefined;
+const nativeDomMessageDescriptor = domExceptionProto
+  ? Object.getOwnPropertyDescriptor(domExceptionProto, "message")
+  : undefined;
 const nativePrototypes = new Set<object>([Error.prototype, TypeError.prototype, RangeError.prototype,
   ReferenceError.prototype, SyntaxError.prototype, URIError.prototype, EvalError.prototype,
-  ...(typeof AggregateError === "function" ? [AggregateError.prototype as object] : [])]);
+  ...(typeof AggregateError === "function" ? [AggregateError.prototype as object] : []),
+  ...(domExceptionProto ? [domExceptionProto] : [])]);
 const brandDescriptor = Object.getOwnPropertyDescriptor(NativeError, "isError");
 const nativeBrand: ((value: unknown) => boolean) | undefined = brandDescriptor && "value" in brandDescriptor &&
   typeof brandDescriptor.value === "function" ? brandDescriptor.value as (value: unknown) => boolean : undefined;
@@ -37,7 +50,19 @@ export function snapshotBrowserEvidence(input: unknown, legacy: LegacyError): Ex
     for (let depth = 0; prototype !== null && depth < 4; depth++) {
       if (!nativePrototypes.has(prototype)) { unsafe = true; return undefined; }
       const descriptor = Object.getOwnPropertyDescriptor(prototype, key);
-      if (descriptor) return stringData(prototype);
+      if (descriptor) {
+        if ("value" in descriptor) return stringData(prototype);
+        const nativeDescriptor =
+          key === "name" ? nativeDomNameDescriptor : key === "message" ? nativeDomMessageDescriptor : undefined;
+        if (nativeDescriptor?.get !== undefined && descriptor.get === nativeDescriptor.get) {
+          try {
+            const resolved: unknown = descriptor.get.call(value);
+            return typeof resolved === "string" ? resolved : undefined;
+          } catch { unsafe = true; return undefined; }
+        }
+        unsafe = true;
+        return undefined;
+      }
       prototype = Object.getPrototypeOf(prototype) as object | null;
     }
     return undefined;
@@ -53,21 +78,46 @@ export function snapshotBrowserEvidence(input: unknown, legacy: LegacyError): Ex
     const message = root ? legacy.message : text(field(value as object, "message"), "Unknown error");
     let stack: unknown = root ? legacy.stack : undefined;
     if (!root) {
-      const formatter = Object.getOwnPropertyDescriptor(NativeError, "prepareStackTrace");
-      const limit = Object.getOwnPropertyDescriptor(NativeError, "stackTraceLimit");
-      // V8 lazily formats even on descriptor inspection. Do not trigger custom
-      // formatting, accessor names/messages, or unbounded native frame work.
-      if (unsafe || name.length > 256 || message.length > 2048 ||
-        (formatter && (!("value" in formatter) || formatter.value !== undefined)) ||
-        (limit && (!("value" in limit) || typeof limit.value !== "number" || limit.value < 0 || limit.value > 64))) unsafe = true;
-      else {
-        const descriptor = Object.getOwnPropertyDescriptor(value as object, "stack");
-        if (descriptor && "value" in descriptor) stack = descriptor.value;
-        else if (descriptor?.get) {
+      const ownDescriptor = Object.getOwnPropertyDescriptor(value as object, "stack");
+      if (unsafe || name.length > 256 || message.length > 2048) {
+        unsafe = true;
+      } else if (ownDescriptor && "value" in ownDescriptor) {
+        if (ownDescriptor.value !== undefined && ownDescriptor.value !== null && typeof ownDescriptor.value !== "string") {
+          unsafe = true;
+        } else {
+          stack = ownDescriptor.value;
+        }
+      } else {
+        const formatter = Object.getOwnPropertyDescriptor(NativeError, "prepareStackTrace");
+        const limit = Object.getOwnPropertyDescriptor(NativeError, "stackTraceLimit");
+        // V8 lazily formats via its stack getter. Do not trigger custom formatting
+        // or unbounded native frame work when invoking a lazy stack accessor.
+        if (
+          (formatter && (!("value" in formatter) || formatter.value !== undefined)) ||
+          (limit && (!("value" in limit) || typeof limit.value !== "number" || limit.value < 0 || limit.value > 64))
+        ) {
+          unsafe = true;
+        } else if (ownDescriptor?.get) {
           nativeStackDescriptor ??= Object.getOwnPropertyDescriptor(new NativeError(), "stack");
-          if (descriptor.get !== nativeStackDescriptor?.get) unsafe = true;
-          else { try { stack = descriptor.get.call(value); } catch { unsafe = true; } }
-        } else if (descriptor) unsafe = true;
+          if (ownDescriptor.get !== nativeStackDescriptor?.get) unsafe = true;
+          else { try { stack = ownDescriptor.get.call(value); } catch { unsafe = true; } }
+        } else if (ownDescriptor) {
+          unsafe = true;
+        } else {
+          // SpiderMonkey (Firefox) defines stack as an accessor on Error.prototype or DOMException.prototype.
+          const isDom = domExceptionProto !== null && Object.getPrototypeOf(value as object) === domExceptionProto;
+          const expectedProto = isDom && nativeDomStackDescriptor?.get ? nativeDomStackDescriptor : nativeProtoStackDescriptor;
+          const currentProto = isDom && nativeDomStackDescriptor?.get
+            ? Object.getOwnPropertyDescriptor(domExceptionProto, "stack")
+            : Object.getOwnPropertyDescriptor(NativeError.prototype, "stack");
+          if (currentProto !== undefined) {
+            if (expectedProto?.get !== undefined && currentProto.get === expectedProto.get) {
+              try { stack = currentProto.get.call(value); } catch { unsafe = true; }
+            } else {
+              unsafe = true;
+            }
+          }
+        }
       }
     }
     const retained = typeof stack === "string" && stack !== "unavailable" ? sanitizeBrowserStackUrls(clip(stack, 16 * 1024)) : null;

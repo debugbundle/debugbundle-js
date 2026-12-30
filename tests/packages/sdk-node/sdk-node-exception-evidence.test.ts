@@ -132,3 +132,46 @@ it("keeps uncaught capture on its smaller budget without invoking a user hook", 
     expect(Buffer.byteLength(JSON.stringify(event.payload.exception_evidence))).toBeLessThanOrEqual(4096);
   } finally { sdk.dispose(); }
 });
+it("captures FastifyError prototypes, DOMException, and materialized stacks safely", () => {
+  withNativeStacks(() => {
+    // Simulate @fastify/error's Object.create(Error.prototype) + Error.captureStackTrace pattern.
+    function FakeFastifyError(this: Record<string, unknown>, message: string) {
+      this["name"] = "FastifyError";
+      this["message"] = message;
+      Error.captureStackTrace(this, FakeFastifyError);
+    }
+    FakeFastifyError.prototype = Object.create(Error.prototype) as object;
+    FakeFastifyError.prototype.constructor = FakeFastifyError;
+    const fastifyErr = new (FakeFastifyError as unknown as new (msg: string) => Error)("Body is not valid JSON");
+    const fastifySnap = snapshotNodeException(fastifyErr, true);
+    expect(fastifySnap.legacy.name).toBe("FastifyError");
+    expect(fastifySnap.legacy.message).toBe("Body is not valid JSON");
+    expect(fastifySnap.legacy.stack).not.toBe("unavailable");
+    expect(fastifySnap.evidence?.nodes[0]?.frames.length).toBeGreaterThan(0);
+    expect(fastifySnap.evidence?.unavailable_reason).toBeNull();
+
+    if (typeof DOMException === "function") {
+      const domErr = new DOMException("The operation was aborted", "AbortError");
+      const domSnap = snapshotNodeException(domErr, true);
+      expect(domSnap.legacy.name).toBe("AbortError");
+      expect(domSnap.legacy.message).toBe("The operation was aborted");
+      expect(domSnap.legacy.stack).not.toBe("unavailable");
+      expect(domSnap.evidence?.unavailable_reason).toBeNull();
+    }
+  });
+
+  // Already-materialized own data stack strings never invoke Error.prepareStackTrace.
+  const prepare = vi.fn(() => { throw new Error("must not format"); });
+  const original = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+  Object.defineProperty(Error, "prepareStackTrace", { configurable: true, value: prepare });
+  try {
+    const materialized = new Error("materialized");
+    Object.defineProperty(materialized, "stack", { value: "Error: materialized\n    at run (/app/main.js:12:4)" });
+    const snap = snapshotNodeException(materialized, true);
+    expect(snap.legacy.stack).toContain("at run (/app/main.js:12:4)");
+    expect(snap.evidence?.nodes[0]?.frames[0]).toMatchObject({ file: "/app/main.js", line: 12, column: 4 });
+    expect(prepare).not.toHaveBeenCalled();
+  } finally {
+    if (original) Object.defineProperty(Error, "prepareStackTrace", original); else Reflect.deleteProperty(Error, "prepareStackTrace");
+  }
+});

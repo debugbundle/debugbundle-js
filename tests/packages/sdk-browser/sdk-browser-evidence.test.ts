@@ -69,3 +69,47 @@ it("reports unsupported aggregate traversal and bounds escaped retained stacks w
   expect(large?.truncated).toBe(true);
   expect(new TextEncoder().encode(JSON.stringify(large)).byteLength).toBeLessThanOrEqual(32768);
 });
+it("retains already-materialized own cause stacks even when Error.prepareStackTrace is set and supports DOMException causes", () => {
+  const formatter = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+  Object.defineProperty(Error, "prepareStackTrace", { configurable: true, value: () => "custom" });
+  try {
+    const cause = new Error("materialized");
+    Object.defineProperty(cause, "stack", { value: "Error: materialized\n    at step (https://app.example/app.js:10:2)" });
+    const graph = snapshotBrowserEvidence(new Error("outer", { cause }), { name: "Error", message: "outer", stack: "unavailable" });
+    if (nativeCauseSupported) {
+      expect(graph?.nodes[1]?.frames[0]).toMatchObject({ function: "step", file: "https://app.example/app.js", line: 10, column: 2 });
+    }
+  } finally {
+    if (formatter) Object.defineProperty(Error, "prepareStackTrace", formatter); else Reflect.deleteProperty(Error, "prepareStackTrace");
+  }
+  if (typeof DOMException === "function") {
+    const domCause = new DOMException("aborted", "AbortError");
+    const graph = snapshotBrowserEvidence(new Error("outer", { cause: domCause }), { name: "Error", message: "outer", stack: "unavailable" });
+    if (nativeCauseSupported) {
+      expect(graph?.nodes[1]).toMatchObject({ name: "AbortError", message: "aborted" });
+    }
+  }
+});
+it("never invokes a post-load hostile getter installed on Error.prototype.stack", () => {
+  let calls = 0;
+  const original = Object.getOwnPropertyDescriptor(Error.prototype, "stack");
+  Object.defineProperty(Error.prototype, "stack", {
+    configurable: true,
+    get() {
+      calls += 1;
+      return "Error: hostile\n    at evil (https://evil.test/x.js:1:1)";
+    }
+  });
+  try {
+    const cause = new Error("missing own stack");
+    Reflect.deleteProperty(cause, "stack");
+    const graph = snapshotBrowserEvidence(new Error("outer", { cause }), { name: "Error", message: "outer", stack: "unavailable" });
+    expect(calls).toBe(0);
+    if (nativeCauseSupported) {
+      expect(graph?.unavailable_reason).toBe("unsafe");
+    }
+  } finally {
+    if (original) Object.defineProperty(Error.prototype, "stack", original);
+    else Reflect.deleteProperty(Error.prototype, "stack");
+  }
+});
