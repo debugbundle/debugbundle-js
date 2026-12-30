@@ -7,6 +7,10 @@ is required for the migrated SDK dependency graph.
 
 ## [Unreleased]
 
+## [3.7.5] - 2026-12-30
+
+- Add branch coverage tests for browser `exception-evidence.ts` non-string own `stack` values, `DOMException` causes under native defaults, and module-load `Error.prototype.stack` accessor identity checking.
+
 ## [3.7.4] - 2026-12-30
 
 - `@debugbundle/sdk-node`: Skip 4xx Fastify errors in `onError` (handled as `request_event` instead of `backend_exception`), wrap `onError` fail-open with proxy-safe integer `statusCode` validation and `finally { done?.(); }`, allow stock Node 24+/26 built-in `ErrorPrepareStackTrace` (with proxy-safe identity check), accept proxy-free `Error.prototype` subclasses (`FastifyError`) and native `DOMException` getters, and accept materialized own `stack` strings.

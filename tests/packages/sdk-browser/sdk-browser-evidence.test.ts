@@ -113,3 +113,59 @@ it("never invokes a post-load hostile getter installed on Error.prototype.stack"
     else Reflect.deleteProperty(Error.prototype, "stack");
   }
 });
+it("flags non-string own stack data values and handles DOMException causes under native defaults", () => {
+  const formatter = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+  const limit = Object.getOwnPropertyDescriptor(Error, "stackTraceLimit");
+  Object.defineProperty(Error, "prepareStackTrace", { configurable: true, value: undefined });
+  Object.defineProperty(Error, "stackTraceLimit", { configurable: true, value: 10 });
+  try {
+    if (nativeCauseSupported) {
+      const badStack = new Error("bad stack");
+      Object.defineProperty(badStack, "stack", { value: 123, configurable: true });
+      const badGraph = snapshotBrowserEvidence(new Error("outer", { cause: badStack }), { name: "Error", message: "outer", stack: "unavailable" });
+      expect(badGraph?.unavailable_reason).toBe("unsafe");
+
+      const domCause = new DOMException("timed out", "TimeoutError");
+      const domGraph = snapshotBrowserEvidence(new Error("outer", { cause: domCause }), { name: "Error", message: "outer", stack: "unavailable" });
+      expect(domGraph?.nodes[1]).toMatchObject({ name: "TimeoutError", message: "timed out" });
+      expect(domGraph?.unavailable_reason).toBeNull();
+    }
+  } finally {
+    if (formatter) Object.defineProperty(Error, "prepareStackTrace", formatter);
+    else Reflect.deleteProperty(Error, "prepareStackTrace");
+    if (limit) Object.defineProperty(Error, "stackTraceLimit", limit);
+    else Reflect.deleteProperty(Error, "stackTraceLimit");
+  }
+});
+it("supports module-load native Error.prototype.stack accessor and rejects throwing DOMException getters", async () => {
+  const original = Object.getOwnPropertyDescriptor(Error.prototype, "stack");
+  const formatter = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+  const limit = Object.getOwnPropertyDescriptor(Error, "stackTraceLimit");
+  Object.defineProperty(Error, "prepareStackTrace", { configurable: true, value: undefined });
+  Object.defineProperty(Error, "stackTraceLimit", { configurable: true, value: 10 });
+  Object.defineProperty(Error.prototype, "stack", {
+    configurable: true,
+    get() {
+      return "Error: proto\n    at frame (https://app.example/proto.js:7:3)";
+    }
+  });
+  try {
+    vi.resetModules();
+    const fresh = await import("../../../packages/sdk-browser/src/exception-evidence.js");
+    const cause = new Error("proto cause");
+    Reflect.deleteProperty(cause, "stack");
+    const graph = fresh.snapshotBrowserEvidence(new Error("outer", { cause }), { name: "Error", message: "outer", stack: "unavailable" });
+    if (nativeCauseSupported) {
+      expect(graph?.nodes[1]?.frames[0]).toMatchObject({ function: "frame", file: "https://app.example/proto.js", line: 7, column: 3 });
+      expect(graph?.unavailable_reason).toBeNull();
+    }
+  } finally {
+    if (original) Object.defineProperty(Error.prototype, "stack", original);
+    else Reflect.deleteProperty(Error.prototype, "stack");
+    if (formatter) Object.defineProperty(Error, "prepareStackTrace", formatter);
+    else Reflect.deleteProperty(Error, "prepareStackTrace");
+    if (limit) Object.defineProperty(Error, "stackTraceLimit", limit);
+    else Reflect.deleteProperty(Error, "stackTraceLimit");
+    vi.resetModules();
+  }
+});
