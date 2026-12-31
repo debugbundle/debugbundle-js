@@ -7,11 +7,11 @@ is required for the migrated SDK dependency graph.
 
 ## [Unreleased]
 
-## [3.8.0] - 2026-12-31
+## [3.8.1] - 2026-12-31
 
 ### Added
 
-- `@debugbundle/sdk-browser`: Add unload-safe `pagehide`, bfcache, and `visibilitychange` session summary flushing (`browser-lifecycle-hooks.ts`), first-touch external referrer and UTM attribution (`analytics-attribution.ts`), country code normalization (`analytics-country.ts`), `document.prerendering` deferral, and enhanced headless/crawler/automated-browser bot classification (`analytics-bot.ts`, `bot-classification.ts`).
+- `@debugbundle/sdk-browser`: Add unload-safe `pagehide`, bfcache, and `visibilitychange` session summary flushing (`browser-lifecycle-hooks.ts`), first-touch external referrer and UTM attribution (`analytics-attribution.ts`), country code normalization (`analytics-country.ts`), `document.prerendering` deferral, enhanced headless/crawler/automated-browser bot classification (`analytics-bot.ts`, `bot-classification.ts`), and lifecycle hook branch coverage tests.
 - Adopt `@debugbundle/shared-types@3.18.0` across `@debugbundle/sdk-browser` and `@debugbundle/sdk-node`.
 
 ## [3.7.5] - 2026-12-30

@@ -8,7 +8,11 @@ import {
 } from "../../../packages/sdk-browser/src/analytics-attribution.js";
 import { isAutomatedAnalyticsBrowser } from "../../../packages/sdk-browser/src/analytics-bot.js";
 import { resolveCountryCodeFromTimeZone } from "../../../packages/sdk-browser/src/analytics-country.js";
-import type { BrowserDeviceInfo } from "../../../packages/sdk-browser/src/types.js";
+import {
+  installBrowserLifecycleHooks,
+  type BrowserLifecycleHookCallbacks
+} from "../../../packages/sdk-browser/src/browser-lifecycle-hooks.js";
+import type { ActiveConfig, BrowserDeviceInfo } from "../../../packages/sdk-browser/src/types.js";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -305,5 +309,195 @@ describe("sdk-browser analytics attribution, geo fallback, bot checks, and lifec
         user_agent: "Mozilla/5.0 (Linux; Android 13; CUBOT P80) Chrome/120.0.0.0 Mobile Safari/537.36"
       })
     ).toBe(false);
+  });
+
+  it("handles browser lifecycle hook edge branches and swallows callback errors safely", () => {
+    const baseConfig = {
+      endpoint: "https://api.debugbundle.com/v1/events",
+      captureConsoleErrors: false,
+      captureConsoleWarnings: false,
+      captureNetworkRequests: false,
+      captureClicks: true,
+      captureResourceErrors: "all"
+    } as unknown as ActiveConfig;
+
+    const createCallbacks = (overrides: Partial<BrowserLifecycleHookCallbacks> = {}): BrowserLifecycleHookCallbacks => ({
+      getConfig: () => baseConfig,
+      getCurrentRoute: () => "/app",
+      isPageUnloading: () => false,
+      setPageUnloading: vi.fn(),
+      canCaptureFrontendException: () => true,
+      captureException: vi.fn(),
+      addBreadcrumb: vi.fn(),
+      captureNetworkRequestFailure: vi.fn(),
+      captureRouteChange: vi.fn(),
+      recordRageClick: () => false,
+      shouldCaptureStructuralActions: () => false,
+      shouldCaptureFrictionSignals: () => false,
+      captureStructuralAction: vi.fn(),
+      captureFrictionClick: vi.fn(),
+      captureSessionSummary: vi.fn(),
+      resetSessionSummaryCapture: vi.fn(),
+      onPrerenderActivated: vi.fn(),
+      flushViaBeacon: vi.fn(),
+      ...overrides
+    });
+
+    // Missing window/document/history sources should safely return empty handles.
+    vi.stubGlobal("window", undefined);
+    vi.stubGlobal("document", undefined);
+    vi.stubGlobal("history", undefined);
+    const emptyHandles = installBrowserLifecycleHooks(baseConfig, createCallbacks());
+    expect(emptyHandles.registeredListeners).toEqual([]);
+    expect(emptyHandles.originalPushState).toBeNull();
+    expect(emptyHandles.originalReplaceState).toBeNull();
+
+    // Install full globals to exercise all branch paths and error isolation.
+    const windowListeners = new Map<string, (event?: unknown) => void>();
+    const documentListeners = new Map<string, (event?: unknown) => void>();
+    const docObj: Record<string, unknown> = {
+      visibilityState: "visible",
+      prerendering: true,
+      addEventListener: (type: string, fn: (event?: unknown) => void) => {
+        documentListeners.set(type, fn);
+      },
+      removeEventListener: vi.fn()
+    };
+    const pushStateSpy = vi.fn();
+    const replaceStateSpy = vi.fn();
+    const historyObj = { pushState: pushStateSpy, replaceState: replaceStateSpy };
+    vi.stubGlobal("window", {
+      addEventListener: (type: string, fn: (event?: unknown) => void) => {
+        windowListeners.set(type, fn);
+      },
+      removeEventListener: vi.fn()
+    });
+    vi.stubGlobal("document", docObj);
+    vi.stubGlobal("history", historyObj);
+
+    const addBreadcrumb = vi.fn();
+    const recordRageClick = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+    const captureStructuralAction = vi.fn();
+    const captureFrictionClick = vi.fn();
+    const resetSessionSummaryCapture = vi.fn();
+    const onPrerenderActivated = vi.fn();
+    const captureSessionSummary = vi.fn();
+    const flushViaBeacon = vi.fn();
+    const callbacks = createCallbacks({
+      addBreadcrumb,
+      recordRageClick,
+      shouldCaptureStructuralActions: () => true,
+      shouldCaptureFrictionSignals: () => true,
+      captureStructuralAction,
+      captureFrictionClick,
+      resetSessionSummaryCapture,
+      onPrerenderActivated,
+      captureSessionSummary,
+      flushViaBeacon,
+      captureRouteChange: () => {
+        throw new Error("route boom");
+      }
+    });
+
+    const handles = installBrowserLifecycleHooks(baseConfig, callbacks);
+
+    // pageshow non-persisted vs persisted
+    windowListeners.get("pageshow")?.({ persisted: false });
+    expect(resetSessionSummaryCapture).not.toHaveBeenCalled();
+    windowListeners.get("pageshow")?.({ persisted: true });
+    expect(resetSessionSummaryCapture).toHaveBeenCalledTimes(1);
+
+    // visibilitychange visible (no-op) vs hidden (flushes)
+    documentListeners.get("visibilitychange")?.();
+    expect(captureSessionSummary).not.toHaveBeenCalled();
+    docObj["visibilityState"] = "hidden";
+    documentListeners.get("visibilitychange")?.();
+    expect(captureSessionSummary).toHaveBeenCalledTimes(1);
+    expect(flushViaBeacon).toHaveBeenCalledTimes(1);
+
+    // prerenderingchange still prerendering (no-op) vs activated
+    documentListeners.get("prerenderingchange")?.();
+    expect(onPrerenderActivated).not.toHaveBeenCalled();
+    docObj["prerendering"] = false;
+    documentListeners.get("prerenderingchange")?.();
+    expect(onPrerenderActivated).toHaveBeenCalledTimes(1);
+
+    // click with rage click, structural action, friction click
+    documentListeners.get("click")?.({
+      target: { tagName: "BUTTON", id: "submit-btn" }
+    });
+    expect(addBreadcrumb).toHaveBeenCalledWith(
+      expect.objectContaining({
+        breadcrumb_type: "click",
+        data: { selector: "button#submit-btn", source: "rage_click" }
+      })
+    );
+    expect(captureStructuralAction).toHaveBeenCalledTimes(1);
+    expect(captureFrictionClick).toHaveBeenCalledTimes(1);
+
+    // submit fallback selector ("form")
+    documentListeners.get("submit")?.({ target: {} });
+    expect(addBreadcrumb).toHaveBeenCalledWith(
+      expect.objectContaining({
+        breadcrumb_type: "form_submit",
+        data: { form: "form", field_count: 0 }
+      })
+    );
+
+    // history pushState/replaceState isolate callback errors
+    expect(() => {
+      historyObj.pushState({}, "", "/next");
+    }).not.toThrow();
+    expect(() => {
+      historyObj.replaceState({}, "", "/replaced");
+    }).not.toThrow();
+    expect(pushStateSpy).toHaveBeenCalledTimes(1);
+    expect(replaceStateSpy).toHaveBeenCalledTimes(1);
+
+    // Verify all listener try/catch error isolation paths and disabled-capture early returns.
+    const throwingCallbacks = createCallbacks({
+      getConfig: () => null,
+      setPageUnloading: () => {
+        throw new Error("unload boom");
+      },
+      canCaptureFrontendException: () => {
+        throw new Error("err boom");
+      },
+      addBreadcrumb: () => {
+        throw new Error("crumb boom");
+      },
+      captureSessionSummary: () => {
+        throw new Error("summary boom");
+      },
+      onPrerenderActivated: () => {
+        throw new Error("prerender boom");
+      }
+    });
+    installBrowserLifecycleHooks(baseConfig, throwingCallbacks);
+    expect(() => windowListeners.get("pagehide")?.()).not.toThrow();
+    expect(() => windowListeners.get("pageshow")?.({ persisted: true })).not.toThrow();
+    expect(() => windowListeners.get("error")?.({})).not.toThrow();
+    expect(() => windowListeners.get("unhandledrejection")?.({})).not.toThrow();
+    expect(() => documentListeners.get("click")?.({ target: { tagName: "DIV" } })).not.toThrow();
+    expect(() => documentListeners.get("submit")?.({ target: {} })).not.toThrow();
+    expect(() => documentListeners.get("visibilitychange")?.()).not.toThrow();
+    expect(() => documentListeners.get("prerenderingchange")?.()).not.toThrow();
+
+    // Also cover disabled exception capture early returns and click throw catch.
+    const disabledCallbacks = createCallbacks({
+      canCaptureFrontendException: () => false,
+      getConfig: () => {
+        throw new Error("config boom");
+      }
+    });
+    installBrowserLifecycleHooks(baseConfig, disabledCallbacks);
+    expect(() => windowListeners.get("error")?.({})).not.toThrow();
+    expect(() => windowListeners.get("unhandledrejection")?.({})).not.toThrow();
+    expect(() => documentListeners.get("click")?.({})).not.toThrow();
+
+    // Invoke all cleanup functions cleanly.
+    for (const cleanup of handles.registeredListeners) {
+      cleanup();
+    }
   });
 });
