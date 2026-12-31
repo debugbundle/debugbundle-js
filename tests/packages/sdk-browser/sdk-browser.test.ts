@@ -51,7 +51,17 @@ describe("sdk-browser", () => {
   });
 
   it("emits opt-in analytics session, page, route, action, funnel, and conversion events", async (): Promise<void> => {
-    const { sdk, transport } = browserFixtures.createSdk({
+    const globals = browserFixtures.installBrowserGlobals();
+    globals.documentTarget.referrer = "https://search.example.org/start?token=secret#section";
+    const transport = vi.fn().mockResolvedValue({ status: 202 });
+    const sdk = browserFixtures.createDebugBundleBrowserSdk();
+    browserFixtures.activeSdks.push(sdk);
+    sdk.init({
+      projectToken: "dbundle_proj_browser",
+      service: "checkout-web",
+      environment: "production",
+      flushInterval: 60_000,
+      transport,
       analytics: {
         enabled: true,
         privacyMode: "custom"
@@ -124,7 +134,7 @@ describe("sdk-browser", () => {
       language: "en-US",
       locale: "en-US",
       viewport_bucket: "large",
-      referrer_domain: "example.com"
+      referrer_domain: "search.example.org"
     });
     expect(events[3]?.payload.dimensions.auth_state).toBe("authenticated");
   });
@@ -371,16 +381,19 @@ describe("sdk-browser", () => {
     globals.fetchMock.mockClear();
     globals.sendBeacon.mockReturnValue(false);
     globals.windowTarget.dispatch("pagehide", { persisted: true });
+    // Direct keepalive fetch is initiated synchronously during pagehide.
+    expect(globals.fetchMock).toHaveBeenCalledTimes(1);
     await browserFixtures.settleAsyncInit();
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    expect(globals.fetchMock).not.toHaveBeenCalled();
-
+    // A second pagehide without a bfcache pageshow restore does not double-emit.
     globals.windowTarget.dispatch("pagehide", { persisted: false });
     await browserFixtures.settleAsyncInit();
     await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(globals.fetchMock).toHaveBeenCalledTimes(1);
 
-    const request = globals.fetchMock.mock.calls[0]?.[1] as { body?: unknown } | undefined;
+    const request = globals.fetchMock.mock.calls[0]?.[1] as { body?: unknown; keepalive?: boolean } | undefined;
+    expect(request?.keepalive).toBe(true);
     const body = JSON.parse(String(request?.body)) as { events: browserFixtures.AnalyticsEvent[] };
     expect(body.events.map((event) => event.payload.kind)).toEqual(["session_summary"]);
     expect(body.events[0]?.payload.route).toEqual({

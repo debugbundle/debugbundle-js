@@ -1,4 +1,13 @@
 import {
+  buildStandardAttributionStorageKey,
+  mergeAnalyticsAttribution,
+  readCurrentAnalyticsAttribution,
+  removeStoredAnalyticsAttribution,
+  resolveStandardAnalyticsAttribution,
+  type AnalyticsSessionAttribution
+} from "./analytics-attribution.js";
+import { isDocumentPrerendering } from "./analytics-bot.js";
+import {
   createBrowserTraceId,
   normalizeSampleRate
 } from "./runtime.js";
@@ -59,6 +68,10 @@ interface BrowserAnalyticsActiveConfig {
   sessionResumed: boolean;
   sessionStartedAtMs: number;
   sessionPageviews: number;
+  attribution: AnalyticsSessionAttribution;
+  attributionStorageKey: string | null;
+  waitingForRemoteConfig: boolean;
+  waitingForPrerender: boolean;
   captureReady: boolean;
   pendingCaptures: Array<() => void>;
   visitorIdHash: string | null;
@@ -162,6 +175,9 @@ export class BrowserAnalyticsController {
 
     const privacyMode = normalizeAnalyticsPrivacyMode(config?.privacyMode);
     const consentRequired = config?.consentRequired === true;
+    const trackReferrers = config?.trackReferrers !== false;
+    const waitingForRemoteConfig = options.deferCapture === true;
+    const waitingForPrerender = isDocumentPrerendering();
     this.active = {
       enabled,
       privacyMode,
@@ -171,7 +187,7 @@ export class BrowserAnalyticsController {
       trackPageViews: config?.trackPageViews !== false,
       trackRouteChanges: config?.trackRouteChanges !== false,
       trackSessions: config?.trackSessions !== false,
-      trackReferrers: config?.trackReferrers !== false,
+      trackReferrers,
       captureActions: true,
       trackActions: config?.trackActions === true,
       trackFrictionSignals: config?.trackFrictionSignals !== false,
@@ -182,7 +198,11 @@ export class BrowserAnalyticsController {
       sessionResumed: false,
       sessionStartedAtMs: Date.now(),
       sessionPageviews: 0,
-      captureReady: options.deferCapture !== true,
+      attribution: readCurrentAnalyticsAttribution(trackReferrers),
+      attributionStorageKey: null,
+      waitingForRemoteConfig,
+      waitingForPrerender,
+      captureReady: !waitingForRemoteConfig && !waitingForPrerender,
       pendingCaptures: [],
       visitorIdHash: null,
       visitorStorageKey: null,
@@ -199,9 +219,35 @@ export class BrowserAnalyticsController {
     }
   }
 
+  public isCaptureReady(): boolean {
+    return this.active?.captureReady === true;
+  }
+
   public markCaptureReady(): void {
     const active = this.active;
-    if (active === null || active.captureReady) {
+    if (active === null) {
+      return;
+    }
+    active.waitingForRemoteConfig = false;
+    this.activateCaptureIfReady(active);
+  }
+
+  public markPrerenderActivated(): void {
+    const active = this.active;
+    if (active === null || !active.waitingForPrerender) {
+      return;
+    }
+    active.waitingForPrerender = false;
+    active.sessionStartedAtMs = Date.now();
+    active.attribution = mergeAnalyticsAttribution(
+      active.attribution,
+      readCurrentAnalyticsAttribution(active.trackReferrers)
+    );
+    this.activateCaptureIfReady(active);
+  }
+
+  private activateCaptureIfReady(active: BrowserAnalyticsActiveConfig): void {
+    if (active.captureReady || active.waitingForRemoteConfig || active.waitingForPrerender) {
       return;
     }
     active.captureReady = true;
@@ -231,13 +277,17 @@ export class BrowserAnalyticsController {
   }
 
   public captureSessionSummary(): void {
-    if (this.active?.trackSessions !== true || this.sessionSummaryCaptured) {
+    if (this.active?.trackSessions !== true || !this.active.captureReady || this.sessionSummaryCaptured) {
       return;
     }
 
     if (this.enqueue("session_summary", {}, this.lastRoute, {})) {
       this.sessionSummaryCaptured = true;
     }
+  }
+
+  public resetSessionSummaryCapture(): void {
+    this.sessionSummaryCaptured = false;
   }
 
   public prepareForUnload(): void {
@@ -465,6 +515,17 @@ export class BrowserAnalyticsController {
       ...active.context,
       ...dimensions
     };
+    active.attribution = mergeAnalyticsAttribution(
+      active.attribution,
+      readCurrentAnalyticsAttribution(active.trackReferrers)
+    );
+    if (active.attributionStorageKey !== null && active.privacyMode === "standard") {
+      active.attribution = resolveStandardAnalyticsAttribution(
+        active.attributionStorageKey,
+        active.attribution,
+        Date.now()
+      );
+    }
     const event: BrowserAnalyticsEventEnvelope = {
       schema_version: ANALYTICS_EVENT_SCHEMA_VERSION,
       event_id: createBrowserTraceId(),
@@ -503,7 +564,12 @@ export class BrowserAnalyticsController {
         signal: normalizeAnalyticsSignal(signal),
         route,
         ...(previousRoute !== null ? { previous_route: previousRoute } : {}),
-        dimensions: buildAnalyticsDimensions(this.host.getDeviceInfo(), active.trackReferrers, mergedDimensions),
+        dimensions: buildAnalyticsDimensions(
+          this.host.getDeviceInfo(),
+          active.trackReferrers,
+          mergedDimensions,
+          active.attribution
+        ),
         custom_dimensions: omitBuiltInAnalyticsDimensions(mergedDimensions)
       }
     };
@@ -566,11 +632,19 @@ export class BrowserAnalyticsController {
       }
       if (session !== null) {
         active.sessionStorageKey = session.storageKey;
+        const attributionKey = buildStandardAttributionStorageKey(session.storageKey);
+        active.attributionStorageKey = attributionKey;
         if (!stillAllowed) {
           removeStoredAnalyticsSession(session.storageKey);
+          removeStoredAnalyticsAttribution(attributionKey);
         } else {
           active.sessionId = session.sessionId;
           active.sessionResumed = session.resumed;
+          active.attribution = resolveStandardAnalyticsAttribution(
+            attributionKey,
+            active.attribution,
+            Date.now()
+          );
         }
       }
       if (stillAllowed) {
@@ -593,8 +667,12 @@ export class BrowserAnalyticsController {
     if (active.sessionStorageKey !== null) {
       removeStoredAnalyticsSession(active.sessionStorageKey);
     }
+    if (active.attributionStorageKey !== null) {
+      removeStoredAnalyticsAttribution(active.attributionStorageKey);
+    }
     active.visitorIdHash = null;
     active.sessionStorageKey = null;
+    active.attributionStorageKey = null;
     active.sessionResumed = false;
     active.standardIdentityInitialized = false;
     active.pendingEvents = [];
@@ -613,6 +691,12 @@ export class BrowserAnalyticsController {
       }
       event.correlation.session_id = active.sessionId;
       event.correlation.visitor_id_hash = active.visitorIdHash;
+      event.payload.dimensions.referrer_domain = active.trackReferrers
+        ? active.attribution.referrer_domain
+        : null;
+      event.payload.dimensions.utm_source = active.attribution.utm_source;
+      event.payload.dimensions.utm_medium = active.attribution.utm_medium;
+      event.payload.dimensions.utm_campaign = active.attribution.utm_campaign;
       this.host.enqueue(event);
     }
   }

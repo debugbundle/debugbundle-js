@@ -1,4 +1,5 @@
 import { sanitizeTelemetry } from "@debugbundle/redaction";
+import { isAutomatedAnalyticsBrowser } from "./analytics-bot.js";
 import { classifyCaptureRuleClientFromUserAgent } from "./shared-lite.js";
 
 /** Explicit, bounded flow observations. This client never navigates or supplies consent UI. */
@@ -59,6 +60,7 @@ function sanitizeFlowLabel(value: unknown): string | undefined {
 }
 function isAutomatedFlowBrowser(): boolean {
   try {
+    if (isAutomatedAnalyticsBrowser(null)) return true;
     const nav = (globalThis as Record<string, unknown>)["navigator"] as
       | { webdriver?: unknown; userAgent?: unknown }
       | undefined;

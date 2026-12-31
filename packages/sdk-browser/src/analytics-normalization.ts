@@ -1,12 +1,17 @@
-import { classifyCaptureRuleClientFromUserAgent } from "./shared-lite.js";
+import {
+  readCurrentAnalyticsAttribution,
+  type AnalyticsSessionAttribution
+} from "./analytics-attribution.js";
+import { isAutomatedAnalyticsBrowser } from "./analytics-bot.js";
+import { resolveCountryCodeFromTimeZone } from "./analytics-country.js";
 import {
   createBrowserTraceId,
   getCryptoSource,
-  getDocumentSource,
   getLocalStorageSource,
   getLocationSource,
   getSessionStorageSource
 } from "./runtime.js";
+export { isAutomatedAnalyticsBrowser };
 import type {
   ActiveConfig,
   BrowserAnalyticsCustomDimensions,
@@ -72,16 +77,6 @@ export interface StandardAnalyticsSession {
   storageKey: string;
   sessionId: string;
   resumed: boolean;
-}
-
-export function isAutomatedAnalyticsBrowser(device: BrowserDeviceInfo | null): boolean {
-  if (device === null) {
-    return false;
-  }
-  if (device.automated === true) {
-    return true;
-  }
-  return classifyCaptureRuleClientFromUserAgent(device.user_agent).client_kind === "bot";
 }
 
 export async function resolveStandardAnalyticsVisitor(
@@ -289,11 +284,11 @@ export function omitBuiltInAnalyticsDimensions(
 export function buildAnalyticsDimensions(
   device: BrowserDeviceInfo | null,
   trackReferrers: boolean,
-  customDimensions: BrowserAnalyticsCustomDimensions
+  customDimensions: BrowserAnalyticsCustomDimensions,
+  attributionOverride?: AnalyticsSessionAttribution
 ): BrowserAnalyticsDimensions {
   const language = normalizeLocale(device?.language ?? null);
-  const locationSource = getLocationSource();
-  const params = new URLSearchParams(typeof locationSource?.search === "string" ? locationSource.search.replace(/^\?/, "") : "");
+  const attribution = attributionOverride ?? readCurrentAnalyticsAttribution(trackReferrers);
   return {
     auth_state: normalizeAuthState(customDimensions["auth_state"]),
     device_type: device?.device_type ?? "unknown",
@@ -304,11 +299,11 @@ export function buildAnalyticsDimensions(
     language,
     locale: language,
     viewport_bucket: getViewportBucket(device),
-    referrer_domain: trackReferrers ? getReferrerDomain() : null,
-    utm_source: normalizeDimensionText(params.get("utm_source"), 128),
-    utm_medium: normalizeDimensionText(params.get("utm_medium"), 128),
-    utm_campaign: normalizeDimensionText(params.get("utm_campaign"), 128),
-    country_code: null,
+    referrer_domain: trackReferrers ? attribution.referrer_domain : null,
+    utm_source: attribution.utm_source,
+    utm_medium: attribution.utm_medium,
+    utm_campaign: attribution.utm_campaign,
+    country_code: resolveCountryCodeFromTimeZone(),
     region_code: null
   };
 }
@@ -418,17 +413,4 @@ function parseMajorVersion(value: string | null): number | null {
 function getViewportBucket(device: BrowserDeviceInfo | null): BrowserAnalyticsDimensions["viewport_bucket"] {
   const width = device?.viewport.width ?? 0;
   return width <= 0 ? "unknown" : width < 640 ? "small" : width < 1024 ? "medium" : "large";
-}
-
-function getReferrerDomain(): string | null {
-  const referrer = getDocumentSource()?.referrer;
-  if (typeof referrer !== "string" || referrer.trim().length === 0) {
-    return null;
-  }
-  try {
-    const hostname = new URL(referrer).hostname;
-    return hostname.length > 0 && hostname.length <= 255 ? hostname : null;
-  } catch {
-    return null;
-  }
 }

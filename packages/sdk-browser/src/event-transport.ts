@@ -457,10 +457,29 @@ export class BrowserEventTransport {
       lane.keepalivePending = true;
       this.keepaliveBytes += requestBytes;
       retainSend(lane, pendingEvents);
-      lane.keepalivePromise = Promise.resolve().then(() => config.fetchImpl!(laneName === "debug" && config.discoverEvidence ? browserEvidenceEndpoint(config.endpoint) : config.endpoint, {
-        method: "POST", headers: getTransportHeaders(config), body, keepalive: true,
-        signal: controller.signal
-      })).then(async (response) => {
+      // Initiate keepalive fetch synchronously within the unload/visibilitychange tick
+      // so browsers dispatch the request before tearing down the page context.
+      const fetchFn = config.fetchImpl;
+      let requestPromise: ReturnType<NonNullable<ActiveConfig["fetchImpl"]>>;
+      try {
+        requestPromise = Promise.resolve(
+          fetchFn(
+            laneName === "debug" && config.discoverEvidence
+              ? browserEvidenceEndpoint(config.endpoint)
+              : config.endpoint,
+            {
+              method: "POST",
+              headers: getTransportHeaders(config),
+              body,
+              keepalive: true,
+              signal: controller.signal
+            }
+          )
+        );
+      } catch (error) {
+        requestPromise = Promise.reject(error instanceof Error ? error : new Error(String(error)));
+      }
+      lane.keepalivePromise = requestPromise.then(async (response) => {
         if (this.getLane(laneName) !== lane) return;
         const retryAfterMs = parseRetryAfter(response.headers?.get("Retry-After") ?? null);
         if (response.status >= 200 && response.status < 300) {

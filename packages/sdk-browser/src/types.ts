@@ -309,6 +309,7 @@ export interface BrowserDocumentSource extends BrowserEventSource {
   readyState?: string;
   referrer?: string;
   visibilityState?: string;
+  prerendering?: boolean;
 }
 
 export interface BrowserHistorySource {
@@ -319,6 +320,7 @@ export interface BrowserHistorySource {
 export interface BrowserNavigatorSource {
   userAgent?: string;
   language?: string;
+  languages?: readonly string[];
   maxTouchPoints?: number;
   webdriver?: boolean;
   connection?: {
@@ -341,7 +343,11 @@ export interface BrowserScreenSource {
 export interface BrowserWindowMetrics {
   innerWidth?: number;
   innerHeight?: number;
+  outerWidth?: number;
+  outerHeight?: number;
   devicePixelRatio?: number;
+  top?: unknown;
+  self?: unknown;
 }
 
 export type BrowserConsoleLike = {
